@@ -1,0 +1,17 @@
+services:
+  server:
+    build: .
+    container_name: qris-listener
+    restart: unless-stopped
+    ports:
+      - "8791:8791"
+    environment:
+      # 1 = pendaftaran merchant terbuka; set 0 setelah akun dibuat
+      # (lihat .env.example).
+      ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-1}
+      DB_PATH: /data/app.db
+    volumes:
+      - qris-data:/data
+
+volumes:
+  qris-data:

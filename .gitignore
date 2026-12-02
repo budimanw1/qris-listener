@@ -1,0 +1,19 @@
+.env
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+__pycache__/
+*.pyc
+# Rahasia lokal — jangan pernah di-commit
+mcp/config-vm.json
+.ngrok-token
+*.jks
+*.keystore
+# Hasil build
+*.apk
+*.aab
+
+# Log & artefak build lokal
+*.log
+.kotlin/
