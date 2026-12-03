@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS devices (
   last_heartbeat TEXT, revoked INTEGER DEFAULT 0);
 CREATE TABLE IF NOT EXISTS seen_signatures (
   device_id TEXT NOT NULL, signature TEXT NOT NULL,
+  seen_at INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (device_id, signature));
 CREATE TABLE IF NOT EXISTS invoices (
   id TEXT PRIMARY KEY, merchant_id TEXT NOT NULL, qris_id TEXT,
@@ -125,6 +126,9 @@ MIGRATIONS = [
     "ALTER TABLE api_keys ADD COLUMN key_last4 TEXT DEFAULT ''",
     "ALTER TABLE api_keys ADD COLUMN last_used_at INTEGER",
     "ALTER TABLE api_keys ADD COLUMN expires_at INTEGER",
+    # Waktu tanda tangan HMAC pertama terlihat, untuk retensi
+    # anti-replay (sapuan berkala di maintenance.py).
+    "ALTER TABLE seen_signatures ADD COLUMN seen_at INTEGER NOT NULL DEFAULT 0",
 ]
 
 
@@ -202,6 +206,18 @@ def _migrate_pending_payable_index(c: sqlite3.Connection) -> None:
               f"{e}", flush=True)
 
 
+def _migrate_seen_signatures_time(c: sqlite3.Connection) -> None:
+    """Isi seen_at untuk baris seen_signatures lama (idempoten).
+
+    Baris lama diisi waktu migrasi (sekarang), BUKAN 0: dengan 0,
+    sapuan retensi pertama akan langsung menghapus semua tanda
+    tangan lama dan membuka celah replay untuk request lama yang
+    masih dalam jendela timestamp. Dengan waktu migrasi, anti-replay
+    lama tetap berlaku penuh selama masa retensi pertama."""
+    c.execute("UPDATE seen_signatures SET seen_at=? WHERE seen_at=0",
+              (now_ms(),))
+
+
 def now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -239,6 +255,7 @@ def conn() -> sqlite3.Connection:
                 pass  # kolom sudah ada
         _migrate_api_key_hashes(c)
         _migrate_pending_payable_index(c)
+        _migrate_seen_signatures_time(c)
         c.commit()
         _local.conn = c
     return c

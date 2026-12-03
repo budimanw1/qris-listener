@@ -1,7 +1,10 @@
 """Entry point server produksi Listener QRIS.
 
-Env: HOST (0.0.0.0), PORT (8791), DB_PATH, ALLOW_REGISTRATION (1),
-SESSION_TTL_DAYS (30).
+Env: HOST (0.0.0.0), PORT (8791), DB_PATH, ALLOW_REGISTRATION (0;
+akun pertama selalu boleh dibuat walau 0), ALLOW_LOCAL_WEBHOOKS (0;
+hanya untuk uji lokal), SESSION_TTL_DAYS (30), BACKUP_DIR
+(<folder DB>/backups), BACKUP_INTERVAL_HOURS (24; 0 = mati),
+BACKUP_KEEP (14), RETENTION_*_DAYS (lihat maintenance.py).
 """
 from __future__ import annotations
 

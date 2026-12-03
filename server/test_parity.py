@@ -54,7 +54,7 @@ HOOK_URL = f"http://127.0.0.1:{hook_httpd.server_address[1]}/hook"
 DB_FILE = os.path.join(os.path.dirname(__file__), "test_parity.db")
 if os.path.exists(DB_FILE):
     os.remove(DB_FILE)
-env = dict(os.environ, DB_PATH=DB_FILE, PORT="8793", HOST="127.0.0.1")
+env = dict(os.environ, DB_PATH=DB_FILE, PORT="8793", HOST="127.0.0.1", ALLOW_REGISTRATION="1", ALLOW_LOCAL_WEBHOOKS="1", BACKUP_INTERVAL_HOURS="0")
 proc = subprocess.Popen([sys.executable, "main.py"], cwd=os.path.dirname(__file__),
                         env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 BASE = "http://127.0.0.1:8793"

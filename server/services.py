@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 import secrets
 import sqlite3
 import threading
@@ -29,6 +30,29 @@ MERCHANT_PACKAGES = [
     "id.bmri.livinmerchant", "id.co.bri.merchant", "co.id.bankbsi.qrismerchant",
     "com.grab.merchant",
 ]
+
+
+def _clean_text(value: str) -> str:
+    """Ganti surrogate tunggal dengan U+FFFD agar teks aman di-encode UTF-8.
+
+    String JSON bisa membawa surrogate tunggal (escape \\ud800 dari
+    klien rusak/emoji terpotong): json.loads menerimanya, tetapi
+    binding SQLite meledak menjadi UnicodeEncodeError -> 500. Untuk
+    event HP itu berarti batch racun yang diulang selamanya (dan
+    transaksi menggantung mengunci DB). Teks sah tidak berubah: emoji
+    utuh adalah pasangan surrogate yang sudah digabung json.loads
+    menjadi satu codepoint."""
+    return "".join("\ufffd" if 0xD800 <= ord(ch) <= 0xDFFF else ch
+                   for ch in value)
+
+
+def _encodable(value: str) -> bool:
+    """True bila string bisa di-encode UTF-8 (tanpa surrogate tunggal)."""
+    try:
+        value.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
 
 
 def merchant_packages(merchant_id: str) -> list[str]:
@@ -288,11 +312,17 @@ def create_invoice(merchant_id: str, amount: int, description: str = "",
         description = ""
     if reference_id is None:
         reference_id = ""
-    if not isinstance(description, str):
+    # Surrogate tunggal dari JSON (escape \ud800) lolos cek tipe/panjang
+    # tetapi meledak menjadi UnicodeEncodeError saat binding SQLite;
+    # tolak dengan kode field yang bersih, bukan pesan codec mentah.
+    if not isinstance(description, str) or len(description) > 255 \
+            or not _encodable(description):
         raise ValueError("description_invalid")
-    if not isinstance(reference_id, str):
+    if not isinstance(reference_id, str) or len(reference_id) > 255 \
+            or not _encodable(reference_id):
         raise ValueError("reference_invalid")
-    if qris_id is not None and not isinstance(qris_id, str):
+    if qris_id is not None and (not isinstance(qris_id, str)
+                                or not _encodable(qris_id)):
         raise ValueError("qris_not_found")
     if expected_nmid is not None and not isinstance(expected_nmid, str):
         raise ValueError("nmid_mismatch")
@@ -415,23 +445,48 @@ def process_event(device, ev: dict) -> dict:
         return _process_event(device, ev)
 
 
-def _str_or_none(value):
+def _str_or_none(value, limit: int | None = None):
     """Nilai teks event dari klien: paksa string agar binding SQLite
-    tidak meledak (list/dict) menjadi 500 yang menggagalkan batch."""
-    if value is None or isinstance(value, str):
-        return value
-    return str(value)
+    tidak meledak (list/dict) menjadi 500 yang menggagalkan batch.
+    `limit` memotong salinan yang disimpan agar teks raksasa dari HP
+    tidak membebani database (parser hanya memindai 2000 karakter
+    pertama, jadi pemotongan tidak mengubah pencocokan nominal)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        value = str(value)
+    # Surrogate tunggal tidak bisa di-encode UTF-8 dan meledak saat
+    # binding SQLite (batch racun); bersihkan, jangan tolak event-nya.
+    value = _clean_text(value)
+    if limit is not None:
+        value = value[:limit]
+    return value
 
 
 def _process_event(device, ev: dict) -> dict:
     c = db.conn()
-    event_id = str(ev.get("id") or uuid.uuid4().hex)
+    client_id = str(ev.get("id") or uuid.uuid4().hex)
+    # ID event dari APK deterministik (nameUUID dari kunci notifikasi +
+    # waktu posting), jadi dua merchant bisa menghasilkan ID yang sama
+    # persis. Kunci dedup wajib dibatasi per-merchant: simpan ID dengan
+    # awalan merchant agar tabrakan lintas-merchant tidak membuang
+    # event (pembayaran merchant lain tidak pernah cocok). Hasil yang
+    # dikembalikan tetap ID asli dari HP agar antreannya bisa menandai
+    # terkirim. ID tak patuh (karakter di luar aman / >128) diganti
+    # UUID server untuk penyimpanan — ID ini juga tampil di URL form
+    # cocokkan manual dashboard, jadi tidak boleh membawa kutip/slash.
+    if re.fullmatch(r"[A-Za-z0-9._-]{1,128}", client_id):
+        event_id = f"{device['merchant_id']}:{client_id}"
+    else:
+        event_id = f"{device['merchant_id']}:{uuid.uuid4().hex}"
     existing = c.execute("SELECT outcome, amount FROM events WHERE id=?",
                          (event_id,)).fetchone()
     if existing:
-        return {"id": event_id, "outcome": existing["outcome"],
+        return {"id": client_id, "outcome": existing["outcome"],
                 "amount": existing["amount"]}
-    pkg = str(ev.get("pkg") or "")
+    # pkg ikut terikat ke SQL (custom_patterns + INSERT events), jadi
+    # surrogate tunggal di sini juga harus dibersihkan lebih dulu.
+    pkg = _clean_text(str(ev.get("pkg") or ""))
     combined = " ".join(str(ev.get(k) or "") for k in
                         ("title", "text", "bigText", "subText", "lines"))
     amount = extract_amount(combined, pkg,
@@ -444,17 +499,26 @@ def _process_event(device, ev: dict) -> dict:
             outcome, invoice_id = _match_invoice(
                 device["merchant_id"], amount, event_id)
     posted_at = ev.get("postedAt")
-    if isinstance(posted_at, bool) or not isinstance(posted_at, int):
+    # postedAt adalah ms epoch dari HP; int di luar rentang wajar
+    # (mis. 10^30 dari klien rusak) meledak menjadi OverflowError saat
+    # binding SQLite -> seluruh batch 500 dan HP mengulang batch yang
+    # sama selamanya (event racun memblokir antrean). Nilai tak wajar
+    # diperlakukan seperti tipe salah: disimpan NULL, event tetap
+    # diproses (pencocokan nominal tidak memakai posted_at).
+    if isinstance(posted_at, bool) or not isinstance(posted_at, int) \
+            or not 0 <= posted_at <= db.now_ms() + 7 * 24 * 3600 * 1000:
         posted_at = None
     try:
         c.execute(
             "INSERT INTO events (id, device_id, merchant_id, pkg, title, text, "
             "big_text, sub_text, lines, group_summary, posted_at, received_at, "
             "amount, outcome, invoice_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (event_id, device["id"], device["merchant_id"], pkg,
-             _str_or_none(ev.get("title")), _str_or_none(ev.get("text")),
-             _str_or_none(ev.get("bigText")), _str_or_none(ev.get("subText")),
-             _str_or_none(ev.get("lines")),
+            (event_id, device["id"], device["merchant_id"], pkg[:128],
+             _str_or_none(ev.get("title"), 2000),
+             _str_or_none(ev.get("text"), 2000),
+             _str_or_none(ev.get("bigText"), 2000),
+             _str_or_none(ev.get("subText"), 2000),
+             _str_or_none(ev.get("lines"), 2000),
              1 if ev.get("groupSummary") else 0, posted_at, db.now_ms(),
              amount, outcome, invoice_id))
     except sqlite3.IntegrityError:
@@ -464,7 +528,7 @@ def _process_event(device, ev: dict) -> dict:
         existing = c.execute("SELECT outcome, amount FROM events WHERE id=?",
                              (event_id,)).fetchone()
         if existing:
-            return {"id": event_id, "outcome": existing["outcome"],
+            return {"id": client_id, "outcome": existing["outcome"],
                     "amount": existing["amount"]}
         raise
     c.commit()
@@ -476,7 +540,7 @@ def _process_event(device, ev: dict) -> dict:
     elif outcome == "unmatched":
         record_event(device["merchant_id"], "payment.unmatched", True,
                      {"amount": amount, "pkg": pkg, "event_id": event_id})
-    return {"id": event_id, "outcome": outcome, "amount": amount}
+    return {"id": client_id, "outcome": outcome, "amount": amount}
 
 
 def _match_invoice(merchant_id: str, amount: int, event_id: str):

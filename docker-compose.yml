@@ -4,14 +4,45 @@ services:
     container_name: qris-listener
     restart: unless-stopped
     ports:
-      - "8791:8791"
+      # Hanya localhost: satu-satunya pintu publik adalah reverse
+      # proxy HTTPS (mis. Caddy) di host yang sama. Jangan ubah ke
+      # "8791:8791" di VPS — dashboard akan bisa diakses HTTP polos
+      # melewati proxy.
+      - "127.0.0.1:8791:8791"
     environment:
-      # 1 = pendaftaran merchant terbuka; set 0 setelah akun dibuat
-      # (lihat .env.example).
-      ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-1}
+      # 0 = pendaftaran tertutup setelah akun pertama dibuat (akun
+      # pertama selalu boleh dibuat walau 0). Set 1 hanya bila
+      # memang ingin pendaftaran terbuka (lihat .env.example).
+      ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-0}
+      # 1 = izinkan URL webhook/notifikasi ke localhost (SSRF).
+      # Hanya untuk pengembangan/uji lokal; jangan di VPS publik.
+      ALLOW_LOCAL_WEBHOOKS: ${ALLOW_LOCAL_WEBHOOKS:-0}
+      # Backup otomatis app.db ke /data/backups (volume yang sama).
+      # Interval 0 = mati. Retensi tabel memakai bawaan di
+      # maintenance.py; sesuaikan lewat RETENTION_*_DAYS bila perlu.
+      # Semua variabel di bawah WAJIB diteruskan di sini: compose
+      # hanya meneruskan variabel yang disebut, jadi mengatur
+      # RETENTION_*/SESSION_TTL_DAYS/BACKUP_DIR di .env tanpa baris
+      # ini tidak berpengaruh apa-apa di container.
+      BACKUP_INTERVAL_HOURS: ${BACKUP_INTERVAL_HOURS:-24}
+      BACKUP_KEEP: ${BACKUP_KEEP:-14}
+      BACKUP_DIR: ${BACKUP_DIR:-/data/backups}
+      SESSION_TTL_DAYS: ${SESSION_TTL_DAYS:-30}
+      RETENTION_SEEN_SIGNATURES_DAYS: ${RETENTION_SEEN_SIGNATURES_DAYS:-30}
+      RETENTION_IDEMPOTENCY_KEYS_DAYS: ${RETENTION_IDEMPOTENCY_KEYS_DAYS:-7}
+      RETENTION_WEBHOOK_DELIVERIES_DAYS: ${RETENTION_WEBHOOK_DELIVERIES_DAYS:-90}
+      RETENTION_EVENTS_DAYS: ${RETENTION_EVENTS_DAYS:-180}
+      RETENTION_API_EVENTS_DAYS: ${RETENTION_API_EVENTS_DAYS:-180}
       DB_PATH: /data/app.db
     volumes:
       - qris-data:/data
+    healthcheck:
+      # Image python:3.12-slim tidak punya curl/wget; pakai python.
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8791/healthz', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
 
 volumes:
   qris-data:

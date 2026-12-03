@@ -31,8 +31,10 @@ Buka `http://localhost:8791`, daftar akun merchant, lalu:
 3. **Tagihan** — buat tagihan, tampilkan QR dinamis ke pelanggan.
 4. **Pengaturan** — isi URL webhook dan salin API key untuk POS/website.
 
-Setelah akun pertama dibuat, set `ALLOW_REGISTRATION=0` di `.env` dan
-`docker compose up -d` ulang agar pendaftaran tertutup.
+Setelah akun pertama dibuat, pendaftaran otomatis tertutup
+(`ALLOW_REGISTRATION` bawaan `0`; akun pertama selalu boleh dibuat
+walau `0` selama database masih kosong). Set `ALLOW_REGISTRATION=1`
+di `.env` hanya bila Anda memang ingin pendaftaran terbuka.
 
 ## Quickstart (tanpa Docker)
 
@@ -146,14 +148,46 @@ simulasi mode uji, perangkat, event) — lihat `mcp/README.md`.
 ## Keamanan & catatan
 
 - Letakkan server di belakang HTTPS (reverse proxy) untuk produksi —
-  aplikasi Android memin host API-nya. Password disimpan PBKDF2-SHA256,
+  aplikasi Android memin host API-nya. `docker-compose.yml` mengikat
+  port hanya ke `127.0.0.1:8791`, jadi reverse proxy adalah
+  satu-satunya pintu publik. Password disimpan PBKDF2-SHA256,
   sesi cookie HttpOnly + CSRF, login dibatasi 5 percobaan/5 menit.
+- URL webhook/notifikasi ke alamat privat dan loopback ditolak
+  penjaga SSRF. Untuk pengembangan/uji lokal, set
+  `ALLOW_LOCAL_WEBHOOKS=1` — jangan pernah di server publik.
 - Server hanya membaca teks notifikasi; dana tidak pernah melewati
   layanan ini. QRIS dinamis dibuat dengan menyisipkan nominal ke payload
   QRIS statis milik merchant sendiri (EMVCo tag 54 + CRC16 ulang).
 - Format notifikasi aplikasi merchant bisa berubah: pola parser
   per-provider ada di `server/amount_parser.py` dan dirancang bisa
   diperbarui dari server.
+
+## Backup, restore & retensi data
+
+**Backup otomatis.** Worker membuat backup `app.db` tiap 24 jam
+(`BACKUP_INTERVAL_HOURS`, 0 = mati) memakai SQLite online backup API —
+aman saat server jalan. Salinan bertimestamp WIB (`app-YYYYMMDD-HHMMSS.db`)
+disimpan di `BACKUP_DIR` (bawaan: folder `backups` di samping file DB,
+di Docker berarti `/data/backups`), diverifikasi `PRAGMA integrity_check`,
+dan dirotasi menyimpan 14 terakhir (`BACKUP_KEEP`). Manual:
+`python3 server/backup.py` (buat sekarang), `--list`, `--verify FILE`.
+Salin berkala ke luar server — backup di volume yang sama tidak
+menolong bila volume hilang.
+
+**Restore.** 1) Hentikan container (`docker compose down`).
+2) Ganti `app.db` di volume dengan salinan backup (hapus juga
+`app.db-wal`/`app.db-shm` lama bila ada). 3) Nyalakan lagi
+(`docker compose up -d`) dan verifikasi `GET /healthz` menjawab ok
+serta login dashboard bisa masuk. HP listener tidak perlu pairing
+ulang karena secret perangkat ikut di dalam backup.
+
+**Retensi.** Sapuan tiap jam menghapus baris yang lebih tua dari masa
+retensi (hari; 0 = jangan hapus): `seen_signatures` 30
+(`RETENTION_SEEN_SIGNATURES_DAYS`), `idempotency_keys` 7,
+`webhook_deliveries` 90 (hanya status final — yang masih pending
+retry tidak pernah dihapus), `events` 180, `api_events` 180.
+`contact_messages` tidak dihapus otomatis (pesan manusia, volume
+kecil). Penghapusan per batch agar tidak mengunci database lama.
 
 ## Lisensi
 

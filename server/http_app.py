@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
+import ipaddress
 import json
 import os
 import re
 import secrets
+import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler
@@ -24,9 +27,33 @@ RATE_LIMIT = 120  # request per menit per API key (API v2)
 _rate_hits: dict[str, list[float]] = {}
 _poll_counts: dict[str, int] = {}
 
-ALLOW_REGISTRATION = os.environ.get("ALLOW_REGISTRATION", "1") == "1"
+# Serialisasi pembuatan invoice ber-Idempotency-Key: tanpa ini, dua
+# request bersamaan dengan kunci sama sama-sama lolos pemeriksaan
+# "sudah ada?" dan membuat invoice ganda (server satu proses threaded;
+# pekerjaannya singkat, pola yang sama dengan _event_lock di services).
+_idem_lock = threading.Lock()
+
+ALLOW_REGISTRATION = os.environ.get("ALLOW_REGISTRATION", "0") == "1"
 STATIC_DIR = os.path.join(os.path.dirname(__file__), "static")
 _login_attempts: dict[str, list[float]] = {}
+
+
+def registration_open() -> bool:
+    """Pendaftaran merchant terbuka?
+
+    Terbuka bila ALLOW_REGISTRATION=1, ATAU belum ada merchant sama
+    sekali di database — akun pertama self-hoster selalu boleh
+    dibuat walau env tertutup, agar instance baru tidak terkunci
+    dari luar. Setelah akun pertama ada, env yang menentukan
+    (bawaan: tertutup)."""
+    if ALLOW_REGISTRATION:
+        return True
+    try:
+        row = db.conn().execute(
+            "SELECT 1 FROM merchants LIMIT 1").fetchone()
+    except Exception:
+        return False
+    return row is None
 
 
 def _valid_http_url(url: str) -> bool:
@@ -162,6 +189,53 @@ class Handler(BaseHTTPRequestHandler):
         # Jangan bocorkan versi Python/runtime lewat header Server.
         return self.server_version
 
+    def send_error(self, code, message=None, explain=None):
+        # Error protokol (metode tak dikenal -> 501, request line
+        # rusak -> 400, URI/header terlalu panjang -> 414/431, versi
+        # HTTP tak didukung -> 505) secara bawaan dibalas
+        # BaseHTTPRequestHandler dengan halaman HTML Inggris tanpa
+        # header keamanan, dan pesan bawaan memantulkan input klien
+        # (nama metode/request line) ke status line + body. Ganti
+        # dengan JSON yang sama seperti error aplikasi: kode stabil,
+        # pesan generik berbahasa Indonesia, header keamanan penuh
+        # dari _send, tanpa pantulan input apa pun. Kontrak API
+        # tidak berubah: jalur ini hanya untuk permintaan yang
+        # memang tidak pernah didukung.
+        self.log_error("code %d, message %s", code, message)
+        _codes = {
+            400: ("bad_request",
+                  "Permintaan tidak valid."),
+            414: ("uri_too_long",
+                  "Alamat permintaan terlalu panjang."),
+            431: ("headers_too_large",
+                  "Header permintaan terlalu besar."),
+            501: ("method_not_allowed",
+                  "Metode HTTP tidak didukung; gunakan GET, HEAD, "
+                  "atau POST."),
+            505: ("http_version_not_supported",
+                  "Versi HTTP tidak didukung."),
+        }
+        err_code, err_msg = _codes.get(
+            code, ("http_error", "Permintaan tidak dapat diproses."))
+        # 1xx/204/304 tidak boleh membawa body (RFC 9110 §15);
+        # send_error di server ini hanya dipanggil untuk 4xx/5xx,
+        # tetapi jaga-jaga agar override ini aman untuk kode lain.
+        if code < 200 or code in (204, 304):
+            body = b""
+        else:
+            body = json.dumps({"code": err_code,
+                               "message": err_msg}).encode()
+        extra = {"Connection": "close"}
+        if code == 501:
+            extra["Allow"] = self._ALLOW
+        try:
+            self._send(code, body, "application/json", extra)
+        except Exception:
+            # Kegagalan menulis (klien sudah putus, dsb.) tidak boleh
+            # menjatuhkan thread handler; cukup tutup koneksi.
+            pass
+        self.close_connection = True
+
     # ---------- util ----------
     def _send(self, status: int, body: bytes, content_type: str, extra=None):
         extra = dict(extra or {})
@@ -171,6 +245,54 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        # Permissions-Policy: dashboard web tidak pernah memakai kamera,
+        # mikrofon, geolokasi, atau perangkat keras lain (QR dibaca dari
+        # berkas gambar; pemindaian kamera ada di aplikasi Android).
+        # Matikan fitur-fitur itu agar suntikan HTML tidak bisa meminta
+        # izin sensitif atas nama halaman ini. clipboard-write tetap
+        # diizinkan untuk origin sendiri karena tombol salin API key /
+        # tautan memakai navigator.clipboard (dengan fallback manual).
+        self.send_header(
+            "Permissions-Policy",
+            "camera=(), microphone=(), geolocation=(), payment=(), "
+            "usb=(), bluetooth=(), serial=(), hid=(), midi=(), "
+            "display-capture=(), clipboard-write=(self)")
+        # COOP/CORP: pisahkan konteks jelajah halaman ini dari jendela
+        # lintas-origin (anti tabnabbing/Spectre) dan larang origin
+        # lain menanam sumber daya kita (statis, API, halaman bayar).
+        # Semua pemakaian memang same-origin; tautan target=_blank
+        # sudah rel=noopener dan tidak ada window.opener/postMessage.
+        # COEP sengaja TIDAK dipasang: logo merek merchant dimuat dari
+        # https eksternal tanpa header CORP, require-corp akan
+        # memblokirnya di halaman bayar.
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        # CSP pertahanan berlapis: semua skrip/gaya/fetch/form memang
+        # same-origin (statis lokal + inline bawaan template), jadi
+        # batasi ke 'self' agar suntikan HTML tidak bisa memuat skrip
+        # luar, menanam <base>, atau mengirim form ke host lain.
+        # 'unsafe-inline' wajib untuk blok <script>/<style> dan handler
+        # onclick bawaan template. img-src longgar untuk logo merek
+        # merchant (https, atau http localhost untuk pengembangan)
+        # dan ikon data: (favicon + CSS Swagger UI).
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+            "style-src 'self' 'unsafe-inline'; "
+            "img-src 'self' data: https: http://localhost:* "
+            "http://127.0.0.1:*; font-src 'self' data:; "
+            "connect-src 'self'; media-src 'self' blob:; "
+            "worker-src 'self' blob:; object-src 'none'; "
+            "base-uri 'self'; form-action 'self'; "
+            "frame-ancestors 'none'")
+        # HSTS hanya bila skema publik HTTPS (sinyal yang sama dengan
+        # flag Secure cookie): browser dipaksa memakai HTTPS untuk host
+        # ini selama setahun. Tanpa sinyal itu (akses HTTP lokal/LAN)
+        # header tidak dikirim agar pengguna self-hosted HTTP tidak
+        # terkunci ke HTTPS yang tidak ada.
+        if self._public_https():
+            self.send_header("Strict-Transport-Security",
+                             "max-age=31536000")
         # Halaman terautentikasi, halaman bayar, dan respons API memuat data
         # sensitif (sesi, API key, nominal): jangan simpan di cache browser
         # atau proxy. Berkas statis boleh meng-override lewat `extra`.
@@ -179,7 +301,10 @@ class Handler(BaseHTTPRequestHandler):
         for k, v in extra.items():
             self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(body)
+        # HEAD: header sama persis dengan GET (termasuk Content-Length),
+        # tetapi body tidak dikirim (RFC 9110 §9.3.2).
+        if self.command != "HEAD":
+            self.wfile.write(body)
 
     def _json(self, status: int, obj: dict):
         self._send(status, json.dumps(obj).encode(), "application/json")
@@ -192,12 +317,41 @@ class Handler(BaseHTTPRequestHandler):
         headers.update(extra or {})
         self._send(303, b"", "text/plain", headers)
 
+    def _public_https(self) -> bool:
+        # True bila proxy di depan menyatakan skema publik HTTPS.
+        # send_error bisa terpanggil sebelum header selesai dibaca
+        # (request line rusak), saat self.headers belum ada.
+        headers = getattr(self, "headers", None)
+        if headers is None:
+            return False
+        proto = (headers.get("X-Forwarded-Proto") or "")
+        return proto.split(",")[0].strip().lower() == "https"
+
+    def _client_ip(self) -> str:
+        # IP klien untuk kunci rate limit. Di belakang proxy lokal
+        # (ngrok/nginx di host yang sama) peer TCP selalu loopback,
+        # jadi tanpa header ini semua pengunjung berbagi satu bucket
+        # rate limit global: satu penyalahguna menghabiskan kuota
+        # pairing/kontak/link-bayar untuk semua orang. Header
+        # X-Forwarded-For hanya dipercaya bila peer adalah loopback:
+        # klien internet langsung tidak bisa memalsukan peer
+        # loopback, jadi header dari klien langsung diabaikan dan
+        # tidak bisa dipakai memutar IP untuk melewati batas. Nilai
+        # yang bukan IP sah diperlakukan seperti tidak ada header.
+        peer = self.client_address[0]
+        if peer in ("127.0.0.1", "::1"):
+            first = (self.headers.get("X-Forwarded-For") or "") \
+                .split(",")[0].strip()
+            try:
+                return str(ipaddress.ip_address(first))
+            except ValueError:
+                pass
+        return peer
+
     def _secure_flag(self) -> str:
         # Flag Secure hanya bila proxy menyatakan skema publik HTTPS;
         # akses HTTP lokal (127.0.0.1) tetap bisa login tanpa flag ini.
-        proto = (self.headers.get("X-Forwarded-Proto") or "")
-        proto = proto.split(",")[0].strip().lower()
-        return "; Secure" if proto == "https" else ""
+        return "; Secure" if self._public_https() else ""
 
     def _body(self, limit: int = 65_536) -> bytes:
         try:
@@ -242,7 +396,12 @@ class Handler(BaseHTTPRequestHandler):
         return session
 
     def _check_csrf(self, session, form: dict):
-        if not secrets.compare_digest(form.get("csrf", ""), session["csrf"]):
+        # Bandingkan sebagai bytes: compare_digest str menolak karakter
+        # non-ASCII (TypeError -> 500), padahal token CSRF sampah dari
+        # form harus dijawab 403 csrf_invalid.
+        if not secrets.compare_digest(
+                form.get("csrf", "").encode("utf-8", "surrogatepass"),
+                session["csrf"].encode()):
             raise ApiError(403, "csrf_invalid")
 
     def _expire_invoices(self, merchant_id: str):
@@ -252,6 +411,11 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         self._route(b"")
 
+    def do_HEAD(self):
+        # Diperlakukan sebagai GET tanpa body (lihat _route/_send);
+        # dipakai pemeriksa kesehatan eksternal (curl -I, uptime monitor).
+        self._route(b"")
+
     def do_POST(self):
         try:
             raw = self._body()
@@ -259,9 +423,54 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(e.status, {"code": e.code, "message": e.message})
         self._route(raw)
 
+    # Metode lain tidak didukung API ini (hanya GET/HEAD/POST).
+    # Tanpa handler ini BaseHTTPRequestHandler membalas 501 HTML
+    # bawaan tanpa header keamanan; kini OPTIONS dijawab 204 dan
+    # PUT/PATCH/DELETE dijawab 405 JSON + Allow (RFC 9110 §15.5.6).
+    _ALLOW = "GET, HEAD, POST, OPTIONS"
+
+    def do_OPTIONS(self):
+        self._drain_body()
+        self._send(204, b"", "text/plain", {"Allow": self._ALLOW})
+
+    def do_PUT(self):
+        self._method_not_allowed()
+
+    def do_PATCH(self):
+        self._method_not_allowed()
+
+    def do_DELETE(self):
+        self._method_not_allowed()
+
+    # TRACE/CONNECT juga harus ditutup eksplisit: tanpa handler,
+    # BaseHTTPRequestHandler membalas 501 HTML bawaan tanpa header
+    # keamanan (dan TRACE adalah metode klasik untuk XST).
+    def do_TRACE(self):
+        self._method_not_allowed()
+
+    def do_CONNECT(self):
+        self._method_not_allowed()
+
+    def _drain_body(self):
+        # Buang body permintaan (bila ada) agar koneksi keep-alive
+        # tidak desinkron; kegagalan baca tidak mengubah respons.
+        try:
+            self._body()
+        except Exception:
+            pass
+
+    def _method_not_allowed(self):
+        self._drain_body()
+        body = json.dumps({
+            "code": "method_not_allowed",
+            "message": "Metode HTTP tidak didukung; gunakan GET, HEAD, "
+                       "atau POST.",
+        }).encode()
+        self._send(405, body, "application/json", {"Allow": self._ALLOW})
+
     def _route(self, raw: bytes):
         path = urlparse(self.path).path
-        method = self.command
+        method = "GET" if self.command == "HEAD" else self.command
         try:
             if path == "/healthz":
                 return self._json(200, {"ok": True})
@@ -340,7 +549,7 @@ class Handler(BaseHTTPRequestHandler):
             return self._html(200, tpl.payment_link_page(
                 link, merchant["name"], merchant["brand_color"] or "#1d4ed8",
                 merchant["brand_logo"] or ""))
-        ip = self.client_address[0]
+        ip = self._client_ip()
         now = time.time()
         hits = [t for t in _rate_hits.get(f"link:{ip}", []) if now - t < 60]
         hits.append(now)
@@ -352,19 +561,26 @@ class Handler(BaseHTTPRequestHandler):
         if not amount:
             try:
                 # Samakan dengan form dashboard: tanpa JS, "50.000" datang
-                # apa adanya dan harus tetap terbaca (bukan "minimal Rp100").
+                # apa adanya dan harus tetap terbaca.
                 amount = int(re.sub(r"[.\s]", "", form.get("amount") or "") or 0)
             except ValueError:
                 amount = 0
-        if not amount or amount < 100:
+        # Batas bawah sama dengan create_invoice/dashboard: lebih dari 0.
+        # (Dulu <100 ditolak di sini saja, sehingga link nominal tetap
+        # di bawah Rp100 yang diterima saat pembuatan tidak bisa dipakai.)
+        if not amount or amount <= 0:
             return self._html(400, tpl.payment_link_page(
                 link, merchant["name"], merchant["brand_color"] or "#1d4ed8",
-                merchant["brand_logo"] or "", "Nominal minimal Rp100.",
+                merchant["brand_logo"] or "",
+                "Nominal harus berupa angka lebih dari 0.",
                 amount=(form.get("amount") or "")[:19],
                 note=(form.get("note") or "")[:120]))
         desc = link["title"]
         if form.get("note"):
             desc += " — " + form["note"][:120]
+        # Judul link lama bisa panjang; keterangan tagihan dibatasi 255,
+        # potong di sini agar pembayaran pembeli tidak gagal karenanya.
+        desc = desc[:255]
         try:
             created = services.create_invoice(link["merchant_id"], amount, desc)
         except ValueError:
@@ -418,7 +634,7 @@ class Handler(BaseHTTPRequestHandler):
     # ---------- API listener (aplikasi Android) ----------
     def _listener_api(self, path, method, raw):
         if path == "/v1/listener/pair" and method == "POST":
-            pair_key = f"pair:{self.client_address[0]}"
+            pair_key = f"pair:{self._client_ip()}"
             pair_now = time.time()
             pair_hits = [t for t in _rate_hits.get(pair_key, [])
                          if pair_now - t < 300]
@@ -430,7 +646,11 @@ class Handler(BaseHTTPRequestHandler):
             data = self._json_body(raw)
             c = db.conn()
             pair_code = data.get("code", "")
-            if not isinstance(pair_code, str):
+            # Surrogate tunggal dari JSON meledak saat binding SELECT di
+            # bawah (UnicodeEncodeError -> 500); perlakukan sebagai kode
+            # tidak valid biasa.
+            if not isinstance(pair_code, str) \
+                    or not services._encodable(pair_code):
                 raise ApiError(400, "pair_code_invalid")
             row = c.execute("SELECT * FROM pair_codes WHERE code=?",
                             (pair_code,)).fetchone()
@@ -450,12 +670,23 @@ class Handler(BaseHTTPRequestHandler):
             dev_name = data.get("name", "Perangkat")
             if not isinstance(dev_name, str) or not dev_name:
                 dev_name = "Perangkat"
+            # Metadata perangkat dari APK dipotong ke batas wajar (bukan
+            # ditolak — pairing tidak boleh gagal karenanya), agar teks
+            # sampai batas body tidak tersimpan apa adanya. Surrogate
+            # tunggal dibersihkan sekalian: tanpa itu INSERT di bawah
+            # meledak UnicodeEncodeError -> 500 dan klaim kode pairing
+            # menggantung dalam transaksi terbuka.
+            dev_name = services._clean_text(dev_name)[:100]
             dev_hash = data.get("deviceHash")
             if not isinstance(dev_hash, str):
                 dev_hash = None
+            else:
+                dev_hash = services._clean_text(dev_hash)[:128]
             app_version = data.get("appVersion")
             if not isinstance(app_version, str):
                 app_version = None
+            else:
+                app_version = services._clean_text(app_version)[:32]
             c.execute(
                 "INSERT INTO devices (id, merchant_id, name, secret, device_hash, "
                 "app_version, paired_at, last_seen_at) VALUES (?,?,?,?,?,?,?,?)",
@@ -508,6 +739,11 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 amount = int(raw_amount or 0)
             except (TypeError, ValueError):
+                raise ApiError(400, "amount_invalid")
+            # Int raksasa (mis. 10^30) lolos int() tetapi meledak
+            # menjadi OverflowError saat binding SQLite -> 500.
+            # Nominal sah tidak pernah di luar 0..MAX_AMOUNT.
+            if amount < 0 or amount > services.MAX_AMOUNT:
                 raise ApiError(400, "amount_invalid")
             since = db.now_ms() - 30 * 24 * 3600 * 1000
             events = c.execute(
@@ -803,50 +1039,62 @@ class Handler(BaseHTTPRequestHandler):
                     and not isinstance(data.get("expected_nmid"), str):
                 errors.append({"field": "expected_nmid",
                                "message": "Harus berupa string."})
+            # OpenAPI menyatakan boolean; tanpa cek tipe, bool("false")
+            # bernilai True sehingga klien yang salah tipe diam-diam
+            # mengaktifkan require_detection.
+            req_det = data.get("require_detection")
+            if req_det is not None and not isinstance(req_det, bool):
+                errors.append({"field": "require_detection",
+                               "message": "Harus boolean (true/false)."})
             if errors:
                 return self._problem(422, "validation_failed", "Validasi gagal",
                                      errors=errors)
             idem_key = self.headers.get("Idempotency-Key", "")[:255]
             req_hash = hashlib.sha256(raw).hexdigest()
-            if idem_key:
-                prev = c.execute(
-                    "SELECT * FROM idempotency_keys WHERE merchant_id=? AND key=?",
-                    (merchant["id"], idem_key)).fetchone()
-                if prev:
-                    if prev["request_hash"] != req_hash:
-                        return self._problem(
-                            422, "idempotency_key_reused",
-                            "Idempotency-Key dipakai ulang",
-                            "Kunci yang sama dipakai dengan body berbeda.")
-                    return self._send(
-                        prev["response_status"], prev["response_body"].encode(),
-                        "application/json",
-                        {**rl, "Idempotency-Replayed": "true"})
-            try:
-                created = services.create_invoice(
-                    merchant["id"], amount, desc, data.get("qris_id"),
-                    reference_id=ref, expires_minutes=exp_min,
-                    livemode=livemode,
-                    require_detection=bool(data.get("require_detection")),
-                    expected_nmid=data.get("expected_nmid"),
-                    allowed_qris_ids=keyinfo["qris_ids"])
-            except ValueError as e:
-                code = str(e)
-                status = 409 if code in ("detection_offline", "nmid_mismatch") else 422
-                return self._problem(status, code, "Invoice tidak bisa dibuat")
-            row = c.execute("SELECT * FROM invoices WHERE id=?",
-                            (created["id"],)).fetchone()
-            resource = self._resource(row)
-            body = json.dumps(resource)
-            if idem_key:
-                c.execute(
-                    "INSERT OR IGNORE INTO idempotency_keys "
-                    "(merchant_id, key, request_hash, response_status, "
-                    "response_body, created_at) VALUES (?,?,?,?,?,?)",
-                    (merchant["id"], idem_key, req_hash, 201, body, db.now_ms()))
-                c.commit()
-            return self._send(201, body.encode(), "application/json",
-                              {**rl, "Location": f"/api/v2/invoices/{resource['id']}"})
+            # Request ber-Idempotency-Key diserialkan (cek -> buat ->
+            # simpan respons) agar request bersamaan dengan kunci sama
+            # menunggu lalu menerima replay, bukan membuat invoice
+            # ganda. Tanpa kunci, jalur biasa tanpa lock.
+            with _idem_lock if idem_key else contextlib.nullcontext():
+                if idem_key:
+                    prev = c.execute(
+                        "SELECT * FROM idempotency_keys WHERE merchant_id=? AND key=?",
+                        (merchant["id"], idem_key)).fetchone()
+                    if prev:
+                        if prev["request_hash"] != req_hash:
+                            return self._problem(
+                                422, "idempotency_key_reused",
+                                "Idempotency-Key dipakai ulang",
+                                "Kunci yang sama dipakai dengan body berbeda.")
+                        return self._send(
+                            prev["response_status"], prev["response_body"].encode(),
+                            "application/json",
+                            {**rl, "Idempotency-Replayed": "true"})
+                try:
+                    created = services.create_invoice(
+                        merchant["id"], amount, desc, data.get("qris_id"),
+                        reference_id=ref, expires_minutes=exp_min,
+                        livemode=livemode,
+                        require_detection=req_det is True,
+                        expected_nmid=data.get("expected_nmid"),
+                        allowed_qris_ids=keyinfo["qris_ids"])
+                except ValueError as e:
+                    code = str(e)
+                    status = 409 if code in ("detection_offline", "nmid_mismatch") else 422
+                    return self._problem(status, code, "Invoice tidak bisa dibuat")
+                row = c.execute("SELECT * FROM invoices WHERE id=?",
+                                (created["id"],)).fetchone()
+                resource = self._resource(row)
+                body = json.dumps(resource)
+                if idem_key:
+                    c.execute(
+                        "INSERT OR IGNORE INTO idempotency_keys "
+                        "(merchant_id, key, request_hash, response_status, "
+                        "response_body, created_at) VALUES (?,?,?,?,?,?)",
+                        (merchant["id"], idem_key, req_hash, 201, body, db.now_ms()))
+                    c.commit()
+                return self._send(201, body.encode(), "application/json",
+                                  {**rl, "Location": f"/api/v2/invoices/{resource['id']}"})
 
         if path == "/api/v2/invoices" and method == "GET":
             if not need("invoices:read"):
@@ -882,8 +1130,15 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     c_created, c_id = base64.urlsafe_b64decode(
                         cursor.encode()).decode().split("|", 1)
+                    # Kursor hasil rekayasa dengan created_at raksasa
+                    # lolos int() tetapi meledak menjadi OverflowError
+                    # saat binding SQLite -> 500, bukan 422. Kursor sah
+                    # selalu membawa created_at invoice nyata (<= kini).
+                    c_ts = int(c_created)
+                    if not 0 <= c_ts <= db.now_ms() + 7 * 24 * 3600 * 1000:
+                        raise ValueError("cursor ts out of range")
                     where += " AND (created_at<? OR (created_at=? AND id<?))"
-                    params += [int(c_created), int(c_created), c_id]
+                    params += [c_ts, c_ts, c_id]
                 except Exception:
                     return self._problem(422, "validation_failed", "Validasi gagal",
                                          errors=[{"field": "cursor",
@@ -915,7 +1170,18 @@ class Handler(BaseHTTPRequestHandler):
                 return self._problem(422, "validation_failed", "Validasi gagal",
                                      errors=[{"field": "wait/limit",
                                               "message": "Harus bilangan bulat."}])
-            types = [t.strip() for t in qs.get("types", [""])[0].split(",") if t.strip()]
+            # Deduplikasi + batasi daftar tipe: tanpa ini, query string
+            # berisi ribuan tipe (atau duplikat tipe sah) menjadi klausa
+            # IN raksasa di setiap polling long-poll. Tipe sah hanya 6;
+            # batas 20 memberi ruang untuk tipe baru tanpa membuka celah.
+            types = list(dict.fromkeys(
+                t.strip() for t in qs.get("types", [""])[0].split(",")
+                if t.strip()))
+            if len(types) > 20:
+                return self._problem(
+                    422, "validation_failed", "Validasi gagal",
+                    errors=[{"field": "types",
+                             "message": "Maksimal 20 tipe event."}])
             after = qs.get("after", [None])[0]
             after_row = None
             if after:
@@ -955,7 +1221,13 @@ class Handler(BaseHTTPRequestHandler):
                 allowed = set(keyinfo["qris_ids"])
                 qris_of: dict = {}
                 kept = []
+                # Kursor berikut = baris terakhir yang benar-benar
+                # diperiksa, bukan terakhir yang diambil: bila loop
+                # berhenti lebih awal (kept mencapai limit), baris
+                # sesudahnya belum diperiksa dan tidak boleh terlewati.
+                examined_id = after
                 for r in fetched:
+                    examined_id = r["id"]
                     try:
                         inv_id = (json.loads(r["data"]).get("data") or {}) \
                             .get("invoice", {}).get("id")
@@ -973,7 +1245,7 @@ class Handler(BaseHTTPRequestHandler):
                         kept.append(r)
                         if len(kept) >= limit:
                             break
-                return kept, next_id
+                return kept, examined_id
 
             rows, next_id = fetch_events()
             if not rows and wait:
@@ -1148,7 +1420,7 @@ class Handler(BaseHTTPRequestHandler):
             if session:
                 return self._redirect("/dashboard")
             return self._html(200, tpl.landing_page(
-                allow_register=ALLOW_REGISTRATION))
+                allow_register=registration_open()))
 
         if path == "/contact" and method == "GET":
             # Banner sukses hanya dari flash server-side sekali-tampil
@@ -1166,19 +1438,19 @@ class Handler(BaseHTTPRequestHandler):
                              "contact_flash=; HttpOnly; Path=/contact; "
                              f"SameSite=Lax; Max-Age=0{self._secure_flag()}"}
             return self._html(200, tpl.contact_page(
-                ok=ok, allow_register=ALLOW_REGISTRATION), extra)
+                ok=ok, allow_register=registration_open()), extra)
 
         if path == "/contact" and method == "POST":
             form = self._form(raw)
             name = (form.get("name") or "").strip()[:100]
             email = (form.get("email") or "").strip()[:150]
             message = (form.get("message") or "").strip()[:2000]
-            key = f"contact:{self.client_address[0]}"
+            key = f"contact:{self._client_ip()}"
             if _rate_limited(key):
                 return self._html(429, tpl.contact_page(
                     error="Terlalu banyak pesan. Coba lagi nanti.",
                     name=name, email=email, message=message,
-                    allow_register=ALLOW_REGISTRATION))
+                    allow_register=registration_open()))
             # Validasi dulu, catat hit sesudahnya: kiriman tidak valid
             # tidak boleh membakar kuota rate-limit. Regex email sama
             # dengan register agar pesan selalu bisa dibalas.
@@ -1187,7 +1459,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self._html(400, tpl.contact_page(
                     error="Isi nama, email yang valid, dan pesan Anda.",
                     name=name, email=email, message=message,
-                    allow_register=ALLOW_REGISTRATION))
+                    allow_register=registration_open()))
             _login_attempts.setdefault(key, []).append(time.time())
             c.execute("INSERT INTO contact_messages (name,email,message,"
                       "created_at) VALUES (?,?,?,?)",
@@ -1203,7 +1475,7 @@ class Handler(BaseHTTPRequestHandler):
             session, _ = self._session()
             if session:
                 return self._redirect("/dashboard")
-            return self._html(200, tpl.login_page(allow_register=ALLOW_REGISTRATION))
+            return self._html(200, tpl.login_page(allow_register=registration_open()))
 
         if path == "/login" and method == "POST":
             form = self._form(raw)
@@ -1212,11 +1484,11 @@ class Handler(BaseHTTPRequestHandler):
             # bisa dilewati dengan variasi huruf besar/kecil atau spasi,
             # dan pengguna yang mengetik spasi di awal/akhir gagal masuk.
             email = form.get("email", "").strip().lower()
-            key = f"{self.client_address[0]}:{email}"
+            key = f"{self._client_ip()}:{email}"
             if _rate_limited(key):
                 return self._html(429, tpl.login_page(
                     "Terlalu banyak percobaan. Coba lagi nanti.",
-                    allow_register=ALLOW_REGISTRATION, email=email))
+                    allow_register=registration_open(), email=email))
             merchant = c.execute("SELECT * FROM merchants WHERE email=?",
                                  (email,)).fetchone()
             if merchant is None:
@@ -1224,30 +1496,30 @@ class Handler(BaseHTTPRequestHandler):
                 _login_attempts.setdefault(key, []).append(time.time())
                 return self._html(401, tpl.login_page(
                     "Email atau password salah.",
-                    allow_register=ALLOW_REGISTRATION, email=email))
+                    allow_register=registration_open(), email=email))
             if not security.verify_password(
                     form.get("password", ""), merchant["password_hash"]):
                 _login_attempts.setdefault(key, []).append(time.time())
                 return self._html(401, tpl.login_page(
                     "Email atau password salah.",
-                    allow_register=ALLOW_REGISTRATION, email=email))
+                    allow_register=registration_open(), email=email))
             token, _ = security.create_session(merchant["id"])
             cookie = (f"session={token}; HttpOnly; Path=/; SameSite=Lax; "
                       f"Max-Age={security.SESSION_TTL}{self._secure_flag()}")
             return self._redirect("/dashboard", {"Set-Cookie": cookie})
 
         if path == "/register" and method == "GET":
-            if not ALLOW_REGISTRATION:
+            if not registration_open():
                 raise ApiError(403, "registration_closed", "Pendaftaran ditutup oleh admin instance.")
             return self._html(200, tpl.register_page(
-                allow_register=ALLOW_REGISTRATION))
+                allow_register=registration_open()))
 
         if path == "/register" and method == "POST":
-            if not ALLOW_REGISTRATION:
+            if not registration_open():
                 raise ApiError(403, "registration_closed")
             # Batasi pendaftaran per IP: tiap percobaan menjalankan
             # PBKDF2 600k iterasi, tanpa batas bisa dipakai menguras CPU.
-            reg_key = f"reg:{self.client_address[0]}"
+            reg_key = f"reg:{self._client_ip()}"
             reg_now = time.time()
             reg_hits = [t for t in _rate_hits.get(reg_key, [])
                         if reg_now - t < 300]
@@ -1256,7 +1528,7 @@ class Handler(BaseHTTPRequestHandler):
             if len(reg_hits) > 10:
                 return self._html(429, tpl.register_page(
                     "Terlalu banyak percobaan pendaftaran. Coba lagi nanti.",
-                    allow_register=ALLOW_REGISTRATION))
+                    allow_register=registration_open()))
             form = self._form(raw)
             email = form.get("email", "").lower().strip()
             name = (form.get("name") or "").strip()[:100] or "Toko Saya"
@@ -1269,11 +1541,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._html(400, tpl.register_page(
                     "Format email tidak valid. Periksa kembali alamat email Anda.",
                     name=name, email=email,
-                    allow_register=ALLOW_REGISTRATION))
+                    allow_register=registration_open()))
             if len(form.get("password", "")) < 8:
                 return self._html(400, tpl.register_page(
                     "Password minimal 8 karakter.", name=name, email=email,
-                    allow_register=ALLOW_REGISTRATION))
+                    allow_register=registration_open()))
+            # Batas atas longgar untuk kata sandi BARU saja: login tidak
+            # dibatasi, jadi akun lama berkata sandi panjang tidak terkunci.
+            if len(form.get("password", "")) > 256:
+                return self._html(400, tpl.register_page(
+                    "Password maksimal 256 karakter.", name=name, email=email,
+                    allow_register=registration_open()))
             if c.execute("SELECT 1 FROM merchants WHERE email=?", (email,)).fetchone():
                 # Pesan generik: tidak mengonfirmasi email mana yang
                 # punya akun (anti-enumerasi), tapi tetap mengarahkan
@@ -1282,7 +1560,7 @@ class Handler(BaseHTTPRequestHandler):
                     "Pendaftaran tidak bisa dilanjutkan dengan email ini. "
                     "Bila Anda sudah punya akun, silakan masuk.",
                     name=name, email=email,
-                    allow_register=ALLOW_REGISTRATION))
+                    allow_register=registration_open()))
             merchant_id = uuid.uuid4().hex
             main_key = security.new_api_key()
             main_prefix, main_last4 = db.api_key_parts(main_key)
@@ -1327,7 +1605,7 @@ class Handler(BaseHTTPRequestHandler):
             if _is_dashboard_path(path):
                 return self._redirect("/login")
             return self._html(404, tpl.not_found_page(
-                allow_register=ALLOW_REGISTRATION))
+                allow_register=registration_open()))
         mid = session["merchant_id"]
         self._expire_invoices(mid)
 
@@ -1460,6 +1738,12 @@ class Handler(BaseHTTPRequestHandler):
                         "Kode unik untuk nominal ini sedang habis dipakai "
                         "tagihan lain. Tunggu tagihan lama kedaluwarsa atau "
                         "ubah nominalnya sedikit.",
+                    "description_invalid":
+                        "Keterangan maksimal 255 karakter. "
+                        "Persingkat keterangannya, lalu coba lagi.",
+                    "reference_invalid":
+                        "ID referensi maksimal 255 karakter. "
+                        "Persingkat ID referensinya, lalu coba lagi.",
                 }.get(str(e), "Tagihan tidak bisa dibuat saat ini. "
                               "Coba lagi sebentar lagi.")
                 return self._html(400, tpl.invoice_new_page(
@@ -1494,7 +1778,34 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/qris" and method == "POST":
             form = self._form(raw)
             self._check_csrf(session, form)
+            label = (form.get("label") or "").strip() or "QRIS"
+            provider = (form.get("provider") or "").strip()
+            nmid = (form.get("nmid") or "").strip()
+            # Label/provider/NMID tampil di dashboard, API, dan tagihan;
+            # batasi panjangnya agar teks raksasa tidak tersimpan apa
+            # adanya (batas body 64 KB bukan batas yang masuk akal).
+            for value, limit, field_label in (
+                    (label, 100, "Label"), (provider, 50, "Provider"),
+                    (nmid, 32, "NMID")):
+                if len(value) > limit:
+                    rows = c.execute(
+                        "SELECT * FROM qris_accounts WHERE merchant_id=?",
+                        (mid,)).fetchall()
+                    return self._html(400, tpl.qris_page(
+                        session, rows,
+                        f"{field_label} terlalu panjang — maksimal "
+                        f"{limit} karakter."))
             payload = form.get("static_payload", "").strip().replace("\n", "").replace("\r", "")
+            # Payload QRIS asli ±200 karakter; payload rakitan ber-CRC sah
+            # dengan banyak tag bisa tersimpan raksasa dan membebani
+            # pembuatan QR dinamis. Batasi 2048 (jauh di atas kebutuhan).
+            if len(payload) > 2048:
+                rows = c.execute(
+                    "SELECT * FROM qris_accounts WHERE merchant_id=?",
+                    (mid,)).fetchall()
+                return self._html(400, tpl.qris_page(
+                    session, rows,
+                    "Payload QRIS terlalu panjang — maksimal 2048 karakter."))
             try:
                 tags = dict(parse_tlv(payload))
                 if tags.get("00") != "01" or not verify_crc(payload):
@@ -1507,9 +1818,8 @@ class Handler(BaseHTTPRequestHandler):
             c.execute(
                 "INSERT INTO qris_accounts (id, merchant_id, label, provider, "
                 "static_payload, nmid, usable, created_at) VALUES (?,?,?,?,?,?,1,?)",
-                (uuid.uuid4().hex, mid, form.get("label", "QRIS"),
-                 form.get("provider", ""), payload,
-                 form.get("nmid", "").strip(), db.now_ms()))
+                (uuid.uuid4().hex, mid, label, provider, payload,
+                 nmid, db.now_ms()))
             c.commit()
             return self._redirect("/qris")
 
@@ -1586,11 +1896,13 @@ class Handler(BaseHTTPRequestHandler):
                     error="Nama key wajib diisi agar key mudah dikenali "
                           "saat dicabut nanti.")
             mode = form.get("mode") if form.get("mode") in ("live", "test") else "live"
-            scopes = [s for s in parse_qs(raw.decode("utf-8", "replace")).get("scopes", [])
-                      if s in ("invoices:read", "invoices:write", "events:read")]
+            scopes = list(dict.fromkeys(
+                s for s in parse_qs(raw.decode("utf-8", "replace")).get("scopes", [])
+                if s in ("invoices:read", "invoices:write", "events:read")))
             if not scopes:
                 scopes = ["invoices:read"]
-            qris_ids = [q for q in parse_qs(raw.decode("utf-8", "replace")).get("qris_ids", []) if q]
+            qris_ids = list(dict.fromkeys(
+                q for q in parse_qs(raw.decode("utf-8", "replace")).get("qris_ids", []) if q))
             if qris_ids:
                 owned = {r["id"] for r in c.execute(
                     "SELECT id FROM qris_accounts WHERE merchant_id=?",
@@ -1682,20 +1994,39 @@ class Handler(BaseHTTPRequestHandler):
                     error="Maksimal 5 endpoint webhook. Hapus salah satu "
                           "endpoint lama bila ingin menambah lagi.")
             ep_url = form.get("url", "").strip()
+            if len(ep_url) > 2048:
+                return self._settings_redirect(
+                    session, "webhook",
+                    error="URL endpoint terlalu panjang — maksimal "
+                          "2048 karakter.")
             if not _valid_http_url(ep_url):
                 return self._settings_redirect(
                     session, "webhook",
                     error="URL endpoint tidak valid. Isi alamat lengkap "
                           "diawali https:// (atau http:// untuk uji lokal).")
             events_raw = (form.get("events") or "*").strip() or "*"
+            # Daftar event sah terpanjang (6 event + koma) hanya 93
+            # karakter; tanpa batas, duplikat event sah sampai batas
+            # body tersimpan apa adanya dan daftar tak dikenal
+            # digemakan utuh ke pesan error.
+            if len(events_raw) > 255:
+                return self._settings_redirect(
+                    session, "webhook",
+                    error="Daftar event terlalu panjang — maksimal 255 "
+                          "karakter. Tulis tiap event sekali saja, "
+                          "pisahkan dengan koma, atau * untuk semua.")
             if events_raw != "*":
-                wanted = [e.strip() for e in events_raw.split(",") if e.strip()]
+                wanted = list(dict.fromkeys(
+                    e.strip() for e in events_raw.split(",") if e.strip()))
                 unknown = [e for e in wanted if e not in KNOWN_WEBHOOK_EVENTS]
                 if unknown or not wanted:
+                    shown = ", ".join(unknown[:3] or ["(kosong)"])
+                    if len(unknown) > 3:
+                        shown += f" … dan {len(unknown) - 3} lainnya"
                     return self._settings_redirect(
                         session, "webhook",
                         error="Event tidak dikenal: "
-                              + ", ".join(unknown or ["(kosong)"])
+                              + shown
                               + ". Event yang sah: "
                               + ", ".join(KNOWN_WEBHOOK_EVENTS)
                               + " — atau * untuk semua.")
@@ -1778,11 +2109,17 @@ class Handler(BaseHTTPRequestHandler):
                                  ("discord_webhook_url", "URL webhook Discord"),
                                  ("slack_webhook_url", "URL webhook Slack")):
                 value = (form.get(field) or "").strip()
+                if len(value) > 2048:
+                    return _profile_error(
+                        f"{label} terlalu panjang — maksimal 2048 karakter.")
                 if value and not _valid_http_url(value):
                     return _profile_error(
                         f"{label} tidak valid. Isi alamat lengkap "
                         "diawali https:// atau kosongkan.")
             brand_logo = (form.get("brand_logo") or "").strip()
+            if len(brand_logo) > 2048:
+                return _profile_error(
+                    "URL logo terlalu panjang — maksimal 2048 karakter.")
             # Nilai lama yang tidak berubah dibiarkan (grandfather); nilai
             # baru wajib URL http/https — skema lain (javascript:, data:)
             # ditolak, dan http non-lokal ditolak agar tidak mixed content
@@ -1796,13 +2133,34 @@ class Handler(BaseHTTPRequestHandler):
                     return _profile_error(
                         "URL logo tidak valid. Isi alamat gambar lengkap "
                         "diawali https:// atau kosongkan.")
+            # Secret/token/chat/paket dibatasi panjangnya: secret bawaan
+            # 32 karakter dan token Telegram ±46 karakter, jadi batas
+            # ini longgar — tanpa batas, teks sampai 64 KB tersimpan apa
+            # adanya dan dipakai berulang (kunci HMAC webhook, URL API
+            # Telegram, config yang dikirim ke HP listener).
+            if len(form.get("webhook_secret") or "") > 256:
+                return _profile_error(
+                    "Secret webhook terlalu panjang — maksimal 256 "
+                    "karakter.")
+            if len((form.get("telegram_bot_token") or "").strip()) > 256:
+                return _profile_error(
+                    "Token Bot Telegram terlalu panjang — maksimal 256 "
+                    "karakter.")
             chat_id = (form.get("telegram_chat_id") or "").strip()
+            if len(chat_id) > 32:
+                return _profile_error(
+                    "Chat ID Telegram terlalu panjang — maksimal 32 "
+                    "karakter.")
             if chat_id and not re.fullmatch(r"-?\d+", chat_id):
                 return _profile_error(
                     "Chat ID Telegram harus berupa angka (boleh diawali "
                     "tanda minus untuk grup). Periksa kembali dari "
                     "@userinfobot.")
             extra_packages = (form.get("extra_packages") or "").strip()
+            if len(extra_packages) > 1024:
+                return _profile_error(
+                    "Paket aplikasi tambahan terlalu panjang — maksimal "
+                    "1024 karakter.")
             if extra_packages:
                 bad_pkg = [p.strip() for p in extra_packages.split(",")
                            if p.strip() and not re.fullmatch(
@@ -1893,6 +2251,27 @@ class Handler(BaseHTTPRequestHandler):
                 return self._html(400, tpl.links_page(
                     session, rows, self._base_url(),
                     "Slug kosong atau sudah dipakai."))
+            # Slug adalah segmen URL yang dibagikan ke pembeli; batasi agar
+            # tautan tetap singkat dan tidak membengkakkan tabel/URL.
+            if len(slug) > 64:
+                return self._html(400, tpl.links_page(
+                    session, rows, self._base_url(),
+                    "Slug maksimal 64 karakter. Pilih yang singkat dan "
+                    "mudah diingat, lalu coba lagi."))
+            # Judul menjadi keterangan tagihan (batas 255); tolak sejak
+            # pembuatan agar merchant tahu, bukan terpotong diam-diam.
+            if len(form.get("title", "")) > 255:
+                return self._html(400, tpl.links_page(
+                    session, rows, self._base_url(),
+                    "Judul maksimal 255 karakter. Persingkat judulnya, "
+                    "lalu coba lagi."))
+            # Deskripsi tampil apa adanya di halaman bayar publik; batasi
+            # agar halaman pembeli tidak membengkak oleh teks raksasa.
+            if len(form.get("description", "")) > 500:
+                return self._html(400, tpl.links_page(
+                    session, rows, self._base_url(),
+                    "Deskripsi maksimal 500 karakter. Persingkat "
+                    "deskripsinya, lalu coba lagi."))
             raw_fixed = (form.get("fixed_amount") or "").strip()
             fixed_val = None
             if raw_fixed:
@@ -1940,9 +2319,26 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/parser" and method == "POST":
             form = self._form(raw)
             self._check_csrf(session, form)
-            pkg = form.get("pkg", "")
+            pkg = (form.get("pkg") or "").strip()
             pattern = form.get("pattern", "").strip()
             if pattern:
+                # pkg dari form tidak boleh dipercaya: tanpa penjaga ini,
+                # teks sampai batas body 64 KB tersimpan apa adanya sebagai
+                # pkg dan baris sampah menumpuk tanpa batas. Pola untuk
+                # aplikasi di luar daftar juga tidak pernah bisa cocok —
+                # pencocokan event hanya berjalan untuk paket yang dikenal
+                # (lihat services._process_event) — jadi tolak sejak simpan
+                # dan arahkan merchant menambah paketnya dulu. Jalur hapus
+                # (pola kosong) dibiarkan agar baris lama tetap bisa dibersihkan.
+                if pkg not in services.merchant_packages(mid):
+                    return self._parser_page(
+                        session, mid,
+                        error="Aplikasi tidak dikenal — pola hanya bisa "
+                              "disimpan untuk aplikasi yang ada di daftar "
+                              "di bawah. Bila ini aplikasi merchant lain, "
+                              "tambahkan dulu nama paketnya di Pengaturan "
+                              "→ Paket aplikasi merchant tambahan, lalu "
+                              "kembali ke sini.")
                 from amount_parser import validate_pattern
                 err = validate_pattern(pattern)
                 if err:
@@ -2033,6 +2429,10 @@ class Handler(BaseHTTPRequestHandler):
                 return self._settings_redirect(
                     session, "akun",
                     error="Kata sandi baru minimal 8 karakter.")
+            if len(new_password) > 256:
+                return self._settings_redirect(
+                    session, "akun",
+                    error="Kata sandi baru maksimal 256 karakter.")
             if new_password != form.get("new_password2", ""):
                 return self._settings_redirect(
                     session, "akun",

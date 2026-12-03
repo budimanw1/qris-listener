@@ -142,10 +142,16 @@ def auth_device(headers, method: str, path: str, raw: bytes):
         raise ApiError(401, "signature_invalid")
     canonical = f"{ts}\n{method}\n{path}\n{body_text}"
     expected = hmac.new(device["secret"], canonical.encode(), hashlib.sha256).hexdigest()
-    if not hmac.compare_digest(expected, sig):
+    # Bandingkan sebagai bytes: compare_digest str menolak karakter
+    # non-ASCII (TypeError -> 500), padahal signature sampah dari klien
+    # harus dijawab 401 signature_invalid.
+    if not hmac.compare_digest(expected.encode(),
+                                sig.encode("utf-8", "surrogatepass")):
         raise ApiError(401, "signature_invalid")
     try:
-        db.conn().execute("INSERT INTO seen_signatures VALUES (?,?)", (device_id, sig))
+        db.conn().execute(
+            "INSERT INTO seen_signatures (device_id, signature, seen_at) "
+            "VALUES (?,?,?)", (device_id, sig, db.now_ms()))
         db.conn().commit()
     except Exception:
         raise ApiError(401, "signature_invalid", "replay terdeteksi")

@@ -13,6 +13,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import os
 import socket
 import threading
 import time
@@ -69,6 +70,16 @@ def _secrets_for(row) -> list[str]:
     return [(merchant["webhook_secret"] if merchant else "") or ""]
 
 
+def _local_webhooks_allowed() -> bool:
+    """Sakelar eksplisit untuk mengizinkan URL loopback (uji lokal).
+
+    Bawaan MATI: di VPS, URL webhook/notifikasi ke localhost bisa
+    dipakai merchant untuk menembak layanan lokal host (SSRF).
+    Hanya nyalakan (ALLOW_LOCAL_WEBHOOKS=1) untuk pengembangan/uji
+    di mesin sendiri — jangan di server publik."""
+    return os.environ.get("ALLOW_LOCAL_WEBHOOKS", "0") == "1"
+
+
 def _url_blocked(url: str) -> str:
     """Balikan alasan blokir (SSRF guard) atau '' bila aman."""
     parsed = urlparse(url)
@@ -76,6 +87,8 @@ def _url_blocked(url: str) -> str:
     if parsed.scheme not in ("http", "https"):
         return "skema tidak didukung"
     is_loopback = host in ("localhost", "127.0.0.1", "::1")
+    if is_loopback and not _local_webhooks_allowed():
+        return "alamat loopback ditolak"
     if parsed.scheme != "https" and not is_loopback:
         return "hanya HTTPS yang diizinkan"
     if is_loopback:
@@ -176,6 +189,16 @@ def run_forever() -> None:
                 # sirkular saat pemuatan modul awal.
                 import services
                 services.refresh_all_device_states()
+                # Backup jatuh tempo (hanya bertindak bila waktunya).
+                import maintenance
+                maintenance.backup.maybe_backup()
+            if ticks % 1800 == 0:  # ±1 jam
+                import maintenance
+                # run_maintenance mencatat jumlah baris terhapus dan
+                # memperingatkan bila sapuan gagal; memanggil
+                # sweep_retention langsung membuang hasilnya dan
+                # kegagalannya tertelan except di bawah tanpa jejak.
+                maintenance.run_maintenance()
         except Exception:
             pass
         _stop.wait(2)

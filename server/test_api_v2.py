@@ -3,12 +3,14 @@ problem+json, cancel, OpenAPI. Jalankan: python3 test_api_v2.py
 """
 from __future__ import annotations
 
+import base64
 import http.cookiejar
 import json
 import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -29,7 +31,7 @@ def check(name, cond, extra=""):
 DB_FILE = os.path.join(os.path.dirname(__file__), "test_v2.db")
 if os.path.exists(DB_FILE):
     os.remove(DB_FILE)
-env = dict(os.environ, DB_PATH=DB_FILE, PORT="8798", HOST="127.0.0.1")
+env = dict(os.environ, DB_PATH=DB_FILE, PORT="8798", HOST="127.0.0.1", ALLOW_REGISTRATION="1", ALLOW_LOCAL_WEBHOOKS="1", BACKUP_INTERVAL_HOURS="0")
 proc = subprocess.Popen([sys.executable, "main.py"], cwd=os.path.dirname(__file__),
                         env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 BASE = "http://127.0.0.1:8798"
@@ -99,10 +101,42 @@ try:
                           {"amount": 50000, "qris_id": ["x"]})
     check("422 qris_id bukan string", status == 422
           and json.loads(text)["errors"][0]["field"] == "qris_id")
+
+    # require_detection harus boolean (OpenAPI: type boolean): string
+    # "false" tidak boleh terbaca True oleh bool() — klien yang salah
+    # tipe harus menerima 422, bukan perilaku require_detection aktif.
+    status, _, text = api("POST", "/api/v2/invoices",
+                          {"amount": 50000, "require_detection": "false"})
+    check("422 require_detection bukan boolean", status == 422
+          and json.loads(text)["errors"][0]["field"] == "require_detection")
+    # Boolean false sah: dengan amount ikut salah, satu-satunya error
+    # field harus amount (tanpa membuat invoice agar hitungan
+    # pagination di bawah tidak bergeser).
+    status, _, text = api("POST", "/api/v2/invoices",
+                          {"amount": -1, "require_detection": False})
+    check("require_detection false boolean lolos validasi", status == 422
+          and [e["field"] for e in json.loads(text)["errors"]] == ["amount"])
     status, _, text = api("POST", "/api/v1/invoices",
                           {"amount": 50000, "description": ["halo"]})
     check("400 v1 description bukan string", status == 400
           and json.loads(text)["code"] == "description_invalid")
+
+    # Surrogate tunggal dari JSON (escape \ud800) tidak bisa di-encode
+    # UTF-8: binding SQLite meledak UnicodeEncodeError. Harus ditolak
+    # dengan kode field bersih, bukan pesan codec mentah / 500.
+    _sur = "\ud800"
+    status, _, text = api("POST", "/api/v2/invoices",
+                          {"amount": 50000, "description": "Topup " + _sur})
+    check("422 v2 description surrogate", status == 422
+          and json.loads(text)["code"] == "description_invalid", text[:200])
+    status, _, text = api("POST", "/api/v2/invoices",
+                          {"amount": 50000, "qris_id": "x" + _sur})
+    check("422 v2 qris_id surrogate", status == 422
+          and json.loads(text)["code"] == "qris_not_found", text[:200])
+    status, _, text = api("POST", "/api/v1/invoices",
+                          {"amount": 50000, "description": "Topup " + _sur})
+    check("400 v1 description surrogate", status == 400
+          and json.loads(text)["code"] == "description_invalid", text[:200])
 
     # 201 + Location + resource snake_case
     status, headers, text = api("POST", "/api/v2/invoices",
@@ -145,6 +179,36 @@ try:
     ids1 = {d["id"] for d in page1["data"]}
     ids2 = {d["id"] for d in page2["data"]}
     check("halaman 2 tanpa tumpang tindih", len(page2["data"]) == 1 and not (ids1 & ids2))
+
+    # Regresi: kursor rekayasa dengan created_at raksasa/negatif harus
+    # 422, bukan 500 (OverflowError saat binding SQLite).
+    for _label, _ts in (("raksasa", 10 ** 30), ("negatif", -5)):
+        _cur = base64.urlsafe_b64encode(f"{_ts}|x".encode()).decode()
+        status, _, text = api("GET", f"/api/v2/invoices?cursor={_cur}")
+        check(f"kursor created_at {_label} 422", status == 422
+              and json.loads(text)["errors"][0]["field"] == "cursor",
+              f"status={status}")
+
+    # idempotency bersamaan: kunci sama dari banyak thread sekaligus
+    # harus menghasilkan tepat satu invoice (race cek-lalu-buat).
+    hasil_bersamaan = []
+    penghalang = threading.Barrier(16)
+
+    def buat_bersamaan():
+        penghalang.wait()
+        hasil_bersamaan.append(api(
+            "POST", "/api/v2/invoices", {"amount": 77000},
+            headers={"Idempotency-Key": "order-race"}))
+
+    utas = [threading.Thread(target=buat_bersamaan) for _ in range(16)]
+    for t in utas:
+        t.start()
+    for t in utas:
+        t.join()
+    id_bersamaan = {json.loads(t[2])["id"] for t in hasil_bersamaan}
+    check("idempotency bersamaan 1 invoice",
+          all(t[0] == 201 for t in hasil_bersamaan) and len(id_bersamaan) == 1,
+          f"ids={len(id_bersamaan)}")
 
     # filter status
     status, _, text = api("GET", "/api/v2/invoices?status=pending")
@@ -276,6 +340,46 @@ try:
                    if (e.get("data") or {}).get("invoice")]
     check("events terfilter batas QRIS",
           inv_q1 in ev_invoices and inv_q2 not in ev_invoices)
+
+    # Kursor events key terbatas tidak boleh melompati event yang belum
+    # diperiksa: event paid sintetis [q1,q2,q2,q2,q1] diambil limit=1
+    # dua halaman -> kedua event q1 terkirim berurutan, tidak ada yang
+    # hilang di tengah.
+    _mid = _dbq("SELECT id FROM merchants WHERE email='v2@test.id'")[0]["id"]
+    _conn = _sq.connect(DB_FILE)
+    _base = int(time.time() * 1000)
+    for _i, _inv in enumerate([inv_q1, inv_q2, inv_q2, inv_q2, inv_q1]):
+        _eid = "evt_" + os.urandom(16).hex()
+        _conn.execute(
+            "INSERT INTO api_events (id, merchant_id, type, livemode, data,"
+            " created_at) VALUES (?,?,?,?,?,?)",
+            (_eid, _mid, "payment.paid", 1,
+             json.dumps({"id": _eid, "type": "payment.paid", "livemode": True,
+                         "data": {"invoice": {"id": _inv}}}),
+             _base + _i * 1000))
+    _conn.commit()
+    _conn.close()
+    _, _, t = api("GET", "/api/v2/events?types=payment.paid&limit=1", key=rk)
+    _p1 = json.loads(t)
+    _, _, t = api("GET", "/api/v2/events?types=payment.paid&limit=1"
+                         f"&after={_p1['next']}", key=rk)
+    _p2 = json.loads(t)
+    _got = [e["data"]["invoice"]["id"] for e in _p1["events"] + _p2["events"]]
+    check("events terbatas: kursor tidak melompati event",
+          _got == [inv_q1, inv_q1])
+
+    # (g2) filter types Events API: duplikat dideduplikasi (hasil sama
+    # seperti satu tipe) dan >20 tipe berbeda ditolak 422, bukan klausa
+    # IN raksasa.
+    _, _, _t1 = api("GET", "/api/v2/events?types=payment.paid", key=rk)
+    _, _, _t2 = api(
+        "GET", "/api/v2/events?types=payment.paid,payment.paid,payment.paid",
+        key=rk)
+    check("events types duplikat dideduplikasi",
+          json.loads(_t1)["events"] == json.loads(_t2)["events"])
+    _many = ",".join(f"tipe{i}" for i in range(21))
+    _s_many, _, _ = api("GET", f"/api/v2/events?types={_many}", key=rk)
+    check("events types >20 ditolak 422", _s_many == 422)
 
     # (h) rate limit per key (unit): kuota key A habis tak memblokir B
     import http_app as _ha  # noqa: E402

@@ -938,7 +938,7 @@ def login_page(error: str = "", allow_register: bool = True,
 <div class="card" style="max-width:420px;margin:40px auto">
 <h2>Masuk</h2>{flash(error)}
 <form method="post" action="/login">
-<label for="f-email">Email</label><input id="f-email" name="email" type="email" required autocomplete="email" value="{esc(email)}">
+<label for="f-email">Email</label><input id="f-email" name="email" type="email" required maxlength="150" autocomplete="email" value="{esc(email)}">
 <label for="f-password">Password</label><input id="f-password" name="password" type="password" required autocomplete="current-password">
 <button type="submit">Masuk</button></form>{reg}</div>""",
         allow_register=allow_register,
@@ -954,7 +954,7 @@ def register_page(error: str = "", name: str = "", email: str = "",
 <form method="post" action="/register">
 <label for="f-name">Nama toko</label><input id="f-name" name="name" required maxlength="100" autocomplete="organization" value="{esc(name)}">
 <label for="f-email-2">Email</label><input id="f-email-2" name="email" type="email" required maxlength="150" autocomplete="email" value="{esc(email)}">
-<label for="f-password-2">Password (min. 8 karakter)</label><input id="f-password-2" name="password" type="password" required minlength="8" autocomplete="new-password">
+<label for="f-password-2">Password (min. 8 karakter)</label><input id="f-password-2" name="password" type="password" required minlength="8" maxlength="256" autocomplete="new-password">
 <button type="submit">Daftar</button></form>
 <p>Sudah punya akun? <a href="/login">Masuk</a></p></div>""",
         allow_register=allow_register,
@@ -1219,8 +1219,8 @@ unik kecil dan membuat QR dinamis — pembeli memindai QR itu, dan pembayaran
 terdeteksi otomatis dalam hitungan detik.</p>
 <form method="post" action="/invoices">{csrf_input(session)}
 <label for="f-amount">Nominal (rupiah)</label><input id="f-amount" class="amount-input" name="amount" type="text" inputmode="numeric" required maxlength="19" placeholder="50.000" value="{esc(amount)}">
-<p class="muted">Minimal Rp100. Titik ribuan terisi otomatis — cukup ketik angkanya.</p>
-<label for="f-description">Deskripsi</label><input id="f-description" name="description" placeholder="Order #123 / Top-up saldo" value="{esc(description)}">
+<p class="muted">Titik ribuan terisi otomatis — cukup ketik angkanya.</p>
+<label for="f-description">Deskripsi</label><input id="f-description" name="description" maxlength="255" placeholder="Order #123 / Top-up saldo" value="{esc(description)}">
 <p class="muted">Catatan untuk Anda sendiri, tampil di daftar tagihan.</p>
 <label for="f-qris_id">Akun QRIS</label><select id="f-qris_id" name="qris_id">{opts}</select>
 <p class="muted">QRIS mana yang menerima uangnya. Bila hanya satu, biarkan saja.</p>
@@ -1293,16 +1293,16 @@ tagihan, dan uangnya masuk ke akun QRIS tersebut seperti biasa.</p>
 tampilkan QR statis toko, tangkap layar (screenshot), lalu unggah gambarnya
 di bawah. Teks QR akan terisi otomatis.</p>
 <form method="post" action="/qris">{csrf_input(session)}
-<label for="f-label">Label</label><input id="f-label" name="label" required placeholder="QRIS Kasir 1">
+<label for="f-label">Label</label><input id="f-label" name="label" required maxlength="100" placeholder="QRIS Kasir 1">
 <p class="muted">Nama bebas untuk membedakan QRIS bila Anda punya lebih dari satu.</p>
-<label for="f-provider">Provider</label><input id="f-provider" name="provider" placeholder="dana / gopay / bca / bri / …">
+<label for="f-provider">Provider</label><input id="f-provider" name="provider" maxlength="50" placeholder="dana / gopay / bca / bri / …">
 <p class="muted">Aplikasi tempat QRIS ini diterbitkan, mis. dana, gopay, bca.</p>
 <label for="f-nmid">NMID (opsional)</label>
-<input id="f-nmid" name="nmid" placeholder="ID0000000000000">
+<input id="f-nmid" name="nmid" maxlength="32" placeholder="ID0000000000000">
 <p class="muted">Nomor identitas merchant yang tercetak di stiker QRIS (diawali
 "ID"). Boleh dikosongkan; berguna sebagai pengaman agar tagihan tidak salah QRIS.</p>
 <label for="payload">Teks QR statis (terisi otomatis dari gambar)</label>
-<textarea id="payload" name="static_payload" rows="4" required placeholder="000201010211…"></textarea>
+<textarea id="payload" name="static_payload" rows="4" required maxlength="2048" placeholder="000201010211…"></textarea>
 <label for="qrfile">Unggah gambar QR statis</label>
 <p class="muted">Tangkapan layar / foto QR statis Anda (atau tempel gambar dengan Ctrl+V):</p>
 <input type="file" id="qrfile" accept="image/*">
@@ -1484,7 +1484,7 @@ def events_page(session, events: list, pending_invoices: list | None = None,
                 f"— {rp(i['payable'])}"
                 f"{' (kedaluwarsa)' if i['status'] == 'expired' else ''}</option>"
                 for i in pending_invoices)
-            action = (f"<form method='post' action='/events/{e['id']}/match' class='match-form' "
+            action = (f"<form method='post' action='/events/{esc(e['id'])}/match' class='match-form' "
                       f"style='display:flex;gap:6px'>{csrf_input(session)}"
                       f"<select name='invoice_id' style='margin:0' aria-label='Pilih tagihan untuk dicocokkan manual'>{opts}</select>"
                       f"<button class='ghost' type='submit'>Cocokkan</button></form>")
@@ -1638,7 +1638,7 @@ key = base64.b64decode(secret.removeprefix("whsec_"))
 expected = "v1," + base64.b64encode(
     hmac.new(key, f"{event_id}.{ts}.".encode() + body,
              hashlib.sha256).digest()).decode()
-assert any(hmac.compare_digest(expected, s)
+assert any(hmac.compare_digest(expected.encode(), s.encode())
            for s in signature_header.split(" "))"""
     events_sample = """curl "__BASE__/api/v2/events?after=evt_9f2c…&types=payment.paid&wait=30" \\
   -H "X-API-Key: __KEY__"
@@ -2011,7 +2011,7 @@ def settings_section_page(session, merchant, section: str, ok: str = "",
 perlu mengisi <b>Nama toko</b>; bagian lain bersifat opsional untuk developer
 atau kebutuhan khusus.</p>
 <form method="post" action="/settings">{csrf_input(session)}
-<label for="f-name-2">Nama toko</label><input id="f-name-2" name="name" value="{esc(merchant['name'])}">
+<label for="f-name-2">Nama toko</label><input id="f-name-2" name="name" maxlength="100" value="{esc(merchant['name'])}">
 <p class="muted">Tampil di halaman bayar yang dilihat pembeli.</p>
 <h3>Webhook lama (untuk developer)</h3>
 <p class="muted">Ini cara lama: satu URL webhook untuk semua pemberitahuan.
@@ -2020,21 +2020,21 @@ ada di halaman <a href="/settings/webhook"><b>Webhook</b></a>. Alamat server And
 Bila Anda memakai endpoint webhook di halaman Webhook, dua kolom
 ini boleh dikosongkan.</p>
 <label for="f-webhook_url">URL Webhook lama</label>
-<input id="f-webhook_url" name="webhook_url" value="{esc(merchant['webhook_url'])}" placeholder="https://pos.example.id/webhook">
-<label for="f-webhook_secret">Secret Webhook lama</label><div class="secret-row"><input id="f-webhook_secret" name="webhook_secret" type="password" autocomplete="off" value="{esc(merchant['webhook_secret'])}"><button type="button" class="ghost" onclick="qrisToggleSecret(this)" aria-pressed="false">Lihat</button></div>
+<input id="f-webhook_url" name="webhook_url" maxlength="2048" value="{esc(merchant['webhook_url'])}" placeholder="https://pos.example.id/webhook">
+<label for="f-webhook_secret">Secret Webhook lama</label><div class="secret-row"><input id="f-webhook_secret" name="webhook_secret" type="password" maxlength="256" autocomplete="off" value="{esc(merchant['webhook_secret'])}"><button type="button" class="ghost" onclick="qrisToggleSecret(this)" aria-pressed="false">Lihat</button></div>
 <h3>Notifikasi ke Anda</h3>
 <p class="muted">Kabar pembayaran lunas dan HP listener offline dikirim ke
 Telegram/Discord/Slack Anda. Kosongkan bila tidak perlu. Untuk Telegram:
 buat bot lewat @BotFather untuk mendapat token, lalu kirim pesan ke bot itu
 dan ambil Chat ID Anda (mis. lewat @userinfobot).</p>
-<label for="f-telegram_bot_token">Token Bot Telegram</label><div class="secret-row"><input id="f-telegram_bot_token" name="telegram_bot_token" type="password" autocomplete="off" value="{esc(merchant['telegram_bot_token'])}" placeholder="123456:ABC-DEF…"><button type="button" class="ghost" onclick="qrisToggleSecret(this)" aria-pressed="false">Lihat</button></div>
-<label for="f-telegram_chat_id">Chat ID Telegram</label><input id="f-telegram_chat_id" name="telegram_chat_id" value="{esc(merchant['telegram_chat_id'])}" placeholder="123456789">
-<label for="f-discord_webhook_url">URL Webhook Discord</label><input id="f-discord_webhook_url" name="discord_webhook_url" value="{esc(merchant['discord_webhook_url'])}" placeholder="https://discord.com/api/webhooks/123456/abcdef">
-<label for="f-slack_webhook_url">URL Webhook Slack</label><input id="f-slack_webhook_url" name="slack_webhook_url" value="{esc(merchant['slack_webhook_url'])}" placeholder="https://hooks.slack.com/services/T000/B000/xxxx">
+<label for="f-telegram_bot_token">Token Bot Telegram</label><div class="secret-row"><input id="f-telegram_bot_token" name="telegram_bot_token" type="password" maxlength="256" autocomplete="off" value="{esc(merchant['telegram_bot_token'])}" placeholder="123456:ABC-DEF…"><button type="button" class="ghost" onclick="qrisToggleSecret(this)" aria-pressed="false">Lihat</button></div>
+<label for="f-telegram_chat_id">Chat ID Telegram</label><input id="f-telegram_chat_id" name="telegram_chat_id" maxlength="32" value="{esc(merchant['telegram_chat_id'])}" placeholder="123456789">
+<label for="f-discord_webhook_url">URL Webhook Discord</label><input id="f-discord_webhook_url" name="discord_webhook_url" maxlength="2048" value="{esc(merchant['discord_webhook_url'])}" placeholder="https://discord.com/api/webhooks/123456/abcdef">
+<label for="f-slack_webhook_url">URL Webhook Slack</label><input id="f-slack_webhook_url" name="slack_webhook_url" maxlength="2048" value="{esc(merchant['slack_webhook_url'])}" placeholder="https://hooks.slack.com/services/T000/B000/xxxx">
 <h3>Tampilan &amp; perilaku</h3>
 <label for="f-brand_color">Warna merek halaman bayar</label><input id="f-brand_color" name="brand_color" type="color" value="{esc(merchant['brand_color'] or '#1d4ed8')}">
 <p class="muted">Warna tombol di halaman bayar yang dilihat pembeli.</p>
-<label for="f-brand_logo">URL logo (opsional)</label><input id="f-brand_logo" name="brand_logo" value="{esc(merchant['brand_logo'])}">
+<label for="f-brand_logo">URL logo (opsional)</label><input id="f-brand_logo" name="brand_logo" maxlength="2048" value="{esc(merchant['brand_logo'])}">
 <p class="muted">Alamat gambar logo toko Anda (https://…), tampil di halaman bayar.</p>
 <label for="f-qris_strategy">Strategi pemilihan QRIS</label>
 <select id="f-qris_strategy" name="qris_strategy">
@@ -2044,7 +2044,7 @@ dan ambil Chat ID Anda (mis. lewat @userinfobot).</p>
 <p class="muted">Hanya berpengaruh bila Anda punya lebih dari satu QRIS:
 "bergiliran" membagi tagihan ke semua QRIS secara bergantian.</p>
 <label for="f-extra_packages">Paket aplikasi merchant tambahan (lanjutan, pisah koma)</label>
-<input id="f-extra_packages" name="extra_packages" value="{esc(merchant['extra_packages'])}" placeholder="com.contoh.ewallet">
+<input id="f-extra_packages" name="extra_packages" maxlength="1024" value="{esc(merchant['extra_packages'])}" placeholder="com.contoh.ewallet">
 <p class="muted">Nama paket (package name) aplikasi e-wallet lain yang
 notifikasinya ingin dipantau HP listener, di luar aplikasi bawaan.</p>
 <button type="submit">Simpan</button></form>
@@ -2077,7 +2077,7 @@ tanpa mengganggu yang lain. <b>Scope</b> = izin yang dimiliki key.
 sungguhan — untuk mencoba integrasi dengan aman.</p>
 <table><tr><th scope="col">Nama</th><th scope="col">Key</th><th scope="col">Mode</th><th scope="col">Scope</th><th scope="col">Terakhir dipakai</th><th scope="col">Kedaluwarsa</th><th scope="col">Status</th><th scope="col"></th></tr>{key_rows}</table>
 <form method="post" action="/settings/api-keys">{csrf_input(session)}
-<label for="f-name-3">Nama key</label><input id="f-name-3" name="name" placeholder="Panel SMM / Uji coba">
+<label for="f-name-3">Nama key</label><input id="f-name-3" name="name" maxlength="100" placeholder="Panel SMM / Uji coba">
 <label for="f-mode">Mode</label><select id="f-mode" name="mode"><option value="live">live (sungguhan)</option>
 <option value="test">test (mode uji, tanpa uang sungguhan)</option></select>
 <label for="f-expires">Masa berlaku</label><select id="f-expires" name="expires">
@@ -2100,9 +2100,9 @@ setiap pembayaran lunas/berubah status. Setiap endpoint punya secret sendiri
 untuk memastikan pemberitahuan benar-benar dari server ini.</p>
 <table><tr><th scope="col">URL</th><th scope="col">Event</th><th scope="col">Secret</th><th scope="col"></th></tr>{ep_rows}</table>
 <form method="post" action="/settings/webhook-endpoints">{csrf_input(session)}
-<label for="f-url">URL (HTTPS)</label><input id="f-url" name="url" required placeholder="https://panel.example.id/webhook">
+<label for="f-url">URL (HTTPS)</label><input id="f-url" name="url" required maxlength="2048" placeholder="https://panel.example.id/webhook">
 <label for="f-events">Event (pisah koma, atau * untuk semua)</label>
-<input id="f-events" name="events" value="*" placeholder="payment.paid,payment.expired">
+<input id="f-events" name="events" value="*" maxlength="255" placeholder="payment.paid,payment.expired">
 <p class="muted">Event yang sah: <code>payment.paid</code> (lunas),
 <code>payment.expired</code> (kedaluwarsa), <code>payment.cancelled</code>
 (dibatalkan), <code>payment.unmatched</code> (pembayaran tak cocok),
@@ -2122,9 +2122,9 @@ perangkat lain. HP listener dan tagihan Anda tidak terpengaruh.</p>
 <label for="f-old_password">Kata sandi lama</label>
 <input id="f-old_password" name="old_password" type="password" autocomplete="current-password" required>
 <label for="f-new_password">Kata sandi baru (minimal 8 karakter)</label>
-<input id="f-new_password" name="new_password" type="password" autocomplete="new-password" required>
+<input id="f-new_password" name="new_password" type="password" autocomplete="new-password" required minlength="8" maxlength="256">
 <label for="f-new_password2">Ulangi kata sandi baru</label>
-<input id="f-new_password2" name="new_password2" type="password" autocomplete="new-password" required>
+<input id="f-new_password2" name="new_password2" type="password" autocomplete="new-password" required minlength="8" maxlength="256">
 <button type="submit">Ganti kata sandi</button></form>
 <h3>Keluar</h3>
 <p class="muted">Keluar dari dashboard di perangkat ini. HP listener dan
@@ -2305,13 +2305,13 @@ website atau aplikasi. Cocok untuk donasi, jasa, atau jualan sederhana.</p>
 {body}</div>
 <div class="card"><h3>Buat Link Bayar</h3>
 <form method="post" action="/links">{csrf_input(session)}
-<label for="f-title">Judul</label><input id="f-title" name="title" required placeholder="Donasi / Jasa desain / Produk X">
-<label for="f-slug">Slug URL (huruf kecil, angka, strip)</label><input id="f-slug" name="slug" required placeholder="donasi">
+<label for="f-title">Judul</label><input id="f-title" name="title" required maxlength="255" placeholder="Donasi / Jasa desain / Produk X">
+<label for="f-slug">Slug URL (huruf kecil, angka, strip)</label><input id="f-slug" name="slug" required maxlength="64" placeholder="donasi">
 <p class="muted">Bagian akhir alamat link Anda, mis. slug "donasi" menjadi
 <code>{esc(base_url)}/l/donasi</code>. Pilih yang singkat dan mudah diingat.</p>
 <label for="f-fixed_amount">Nominal tetap (kosongkan bila pembeli mengisi sendiri)</label>
 <input id="f-fixed_amount" class="amount-input" name="fixed_amount" type="text" inputmode="numeric" maxlength="19" placeholder="50.000">
-<label for="f-description-2">Deskripsi</label><input id="f-description-2" name="description">
+<label for="f-description-2">Deskripsi</label><input id="f-description-2" name="description" maxlength="500">
 <button type="submit">Buat link</button></form></div>""" + _AMOUNT_JS)
 
 
@@ -2353,7 +2353,7 @@ def parser_page(session, packages: list, patterns: dict, defaults: dict,
 <span class='muted'>Bawaan: {esc(default)}</span></td><td>
 <form method="post" action="/parser">{csrf_input(session)}
 <input type="hidden" name="pkg" value="{esc(pkg)}">
-<input id="pat-{esc(pkg)}" name="pattern" value="{esc(custom)}" aria-label='Pola regex kustom untuk {esc(pkg)}' placeholder="Regex kustom, kosongkan = pakai bawaan">
+<input id="pat-{esc(pkg)}" name="pattern" maxlength="300" value="{esc(custom)}" aria-label='Pola regex kustom untuk {esc(pkg)}' placeholder="Regex kustom, kosongkan = pakai bawaan">
 <button class="ghost" type="submit">Simpan</button></form></td></tr>"""
     pkg_opts = "".join(f"<option value='{esc(p)}'>{esc(p)}</option>" for p in packages)
     return layout("Template Parser", session, f"""
@@ -2371,7 +2371,7 @@ uji di bawah untuk memastikan pola bekerja sebelum disimpan.</p>
 <form method="post" action="/parser/test">{csrf_input(session)}
 <label for="f-pkg">Aplikasi</label><select id="f-pkg" name="pkg">{pkg_opts}</select>
 <label for="f-sample">Teks notifikasi contoh</label>
-<textarea id="f-sample" name="sample" rows="3" placeholder="Pembayaran diterima Rp50.123 dari …"></textarea>
+<textarea id="f-sample" name="sample" rows="3" maxlength="2000" placeholder="Pembayaran diterima Rp50.123 dari …"></textarea>
 <button type="submit">Uji</button></form>
 {f"<p class='ok'>{esc(test_result)}</p>" if test_result else ""}</div>""")
 
