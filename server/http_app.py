@@ -2078,8 +2078,11 @@ class Handler(BaseHTTPRequestHandler):
             return self._html(200, tpl.docs_page(session, merchant, self._base_url()))
 
         if path == "/contact-messages" and method == "GET":
-            # Data operator: instance self-hosted satu operator, jadi
-            # semua pesan masuk ditampilkan untuk akun yang login.
+            # Data operator: hanya merchant pertama (operator instance)
+            # yang boleh membaca pesan masuk; merchant lain ditolak agar
+            # kotak masuk operator tidak bocor pada instance multi-akun.
+            if not session["is_operator"]:
+                return self._html(403, tpl.forbidden_page(session))
             rows = c.execute(
                 "SELECT * FROM contact_messages "
                 "ORDER BY created_at DESC, id DESC LIMIT 200").fetchall()

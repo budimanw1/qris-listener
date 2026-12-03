@@ -688,6 +688,17 @@ _DRAWER_JS = (
 )
 
 
+def _is_operator(session) -> bool:
+    """True bila sesi milik merchant pertama (operator instance).
+
+    Sesi uji berbentuk dict polos tanpa kolom is_operator: perlakukan
+    sebagai bukan operator (menu operator disembunyikan)."""
+    try:
+        return bool(session["is_operator"])
+    except Exception:
+        return False
+
+
 def layout(title: str, session, content: str, allow_register: bool = True,
            description: str = "") -> str:
     brand_href = "/dashboard" if session else "/"
@@ -700,12 +711,14 @@ def layout(title: str, session, content: str, allow_register: bool = True,
     bottomnav = ""
     body_class = ""
     if session:
+        _kontak = ('<a href="/contact-messages">Pesan Kontak</a>'
+                   if _is_operator(session) else "")
         links = (
             '<a href="/dashboard">Quickstart</a><a href="/invoices">Tagihan</a>'
             '<a href="/links">Link Bayar</a><a href="/qris">QRIS</a>'
             '<a href="/devices">Perangkat</a><a href="/events">Notifikasi</a>'
             '<a href="/analytics">Analitik</a><a href="/webhooks">Log Webhook</a>'
-            '<a href="/parser">Parser</a><a href="/contact-messages">Pesan Kontak</a>'
+            '<a href="/parser">Parser</a>' + _kontak +
             '<a href="/settings">Pengaturan</a>'
             '<a href="/docs">Dokumentasi API</a>'
         )
@@ -732,7 +745,9 @@ def layout(title: str, session, content: str, allow_register: bool = True,
             + _nav_link("/events", "Notifikasi")
             + "<div class='nav-label'>Pantau</div>"
             + _nav_link("/analytics", "Analitik") + _nav_link("/webhooks", "Log Webhook")
-            + _nav_link("/parser", "Parser") + _nav_link("/contact-messages", "Pesan Kontak")
+            + _nav_link("/parser", "Parser")
+            + (_nav_link("/contact-messages", "Pesan Kontak")
+               if _is_operator(session) else "")
             + "<div class='nav-label'>Akun</div>"
             + _nav_link("/settings", "Pengaturan") + _nav_link("/docs", "Dokumentasi API")
         )
@@ -818,6 +833,7 @@ def layout(title: str, session, content: str, allow_register: bool = True,
         f"<main id='konten'><h1 class='sr-only'>{esc(title)}</h1>{content}</main>"
         f"<footer>Listener QRIS — open-source, self-hosted. · "
         f"<a href='/api/docs'>Dokumentasi API</a> · "
+        f"<a href='https://github.com/budimanw1/qris-listener'>GitHub</a> · "
         f"<a href='/contact'>Kontak</a></footer>"
         f"{bottomnav}{active_js}</body></html>"
     )
@@ -960,6 +976,16 @@ def register_page(error: str = "", name: str = "", email: str = "",
         allow_register=allow_register,
         description="Daftar akun merchant Listener QRIS — deteksi pembayaran "
                     "QRIS otomatis tanpa biaya per transaksi.")
+
+
+def forbidden_page(session) -> str:
+    return layout("Akses ditolak", session, """
+<div class="card" style="max-width:560px;margin:40px auto;text-align:center">
+<h2>403 — Akses ditolak</h2>
+<p class="muted">Halaman ini khusus operator server. Akun Anda tidak
+memiliki akses ke data operator.</p>
+<p><a class="btn" href="/dashboard">Ke dashboard</a></p>
+</div>""")
 
 
 def not_found_page(allow_register: bool = True) -> str:

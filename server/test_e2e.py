@@ -520,6 +520,34 @@ try:
     status, html_text = req("GET", "/dashboard")
     check("menu Pesan Kontak ada di navigasi", "Pesan Kontak" in html_text)
 
+    # Regresi: pesan kontak adalah data operator — merchant kedua
+    # tidak boleh membaca kotak masuk operator, dan menunya tersembunyi.
+    # Tulis langsung ke DB_FILE server uji (koneksi db proses uji
+    # menunjuk berkas lain).
+    _ck = sqlite3.connect(DB_FILE)
+    _now_k = int(time.time() * 1000)
+    _mid_k = uuid.uuid4().hex
+    _ck.execute(
+        "INSERT INTO merchants (id,name,email,password_hash,api_key,"
+        "created_at) VALUES (?,?,?,?,?,?)",
+        (_mid_k, "Toko Kontak", "kontak2@test.id", "x",
+         "key" + _mid_k[:12], _now_k))
+    _tok_k = "tok-uji-kontak-" + _mid_k[:8]
+    _ck.execute(
+        "INSERT INTO sessions (token,merchant_id,csrf,created_at,"
+        "expires_at) VALUES (?,?,?,?,?)",
+        (_tok_k, _mid_k, "csrfk", _now_k, _now_k + 3600 * 1000))
+    _ck.commit()
+    _ck.close()
+    _st_k, _, _html_k = raw_req("GET", "/contact-messages",
+                                headers={"Cookie": f"session={_tok_k}"})
+    check("pesan kontak: merchant bukan operator ditolak 403",
+          _st_k == 403 and "Halo dari uji e2e" not in _html_k)
+    _st_k, _, _html_k = raw_req("GET", "/dashboard",
+                                headers={"Cookie": f"session={_tok_k}"})
+    check("menu Pesan Kontak tersembunyi untuk bukan operator",
+          _st_k == 200 and "Pesan Kontak" not in _html_k)
+
     # Halaman bayar: status final tanpa "Berlaku s.d.", pending dengan
     # <noscript> berisi qrString yang bisa disalin.
     status, html_text = req("GET", f"/pay/{invoice['id']}")
@@ -698,6 +726,21 @@ try:
                              {"code": _pair_sur, "name": "HP " + _sur + " Kasir",
                               "appVersion": "0.1.0", "deviceHash": "abc"})
     check("pair name surrogate tetap berhasil", status == 200, str(paired_sur))
+
+    # Regresi: isdigit() menerima digit Unicode non-desimal (mis.
+    # superscript "²") yang ditolak int() dengan ValueError. Grup
+    # tangkap pola kustom yang menangkap karakter itu tidak boleh
+    # meledak menjadi 500 / event racun; nominal sah tetap terbaca
+    # dan pencocokan lanjut ke kemunculan berikutnya.
+    import amount_parser as _ap  # noqa: E402
+    check("parser: digit superscript bukan 500",
+          _ap.extract_amount("Rp ²²", "id.dana", [r"Rp\s?(\S+)"]) is None)
+    check("parser: superscript dilewati, nominal berikutnya terbaca",
+          _ap.extract_amount("Rp ²² lalu Rp10.000", "id.dana",
+                             [r"Rp\s?(\S+)"]) == 10000)
+    check("parser: nominal sah tetap terbaca",
+          _ap.extract_amount("Pembayaran diterima Rp50.123",
+                             "id.dana") == 50123)
 
     # Regresi: dict rate-limit/flash tidak boleh menumpuk kunci selamanya.
     os.environ["DB_PATH"] = DB_FILE

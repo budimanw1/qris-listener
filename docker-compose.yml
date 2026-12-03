@@ -14,6 +14,9 @@ services:
       # pertama selalu boleh dibuat walau 0). Set 1 hanya bila
       # memang ingin pendaftaran terbuka (lihat .env.example).
       ALLOW_REGISTRATION: ${ALLOW_REGISTRATION:-0}
+      # Email akun operator instance (boleh membaca pesan kontak
+      # masuk). Kosong = merchant pertama yang terdaftar.
+      OPERATOR_EMAIL: ${OPERATOR_EMAIL:-}
       # 1 = izinkan URL webhook/notifikasi ke localhost (SSRF).
       # Hanya untuk pengembangan/uji lokal; jangan di VPS publik.
       ALLOW_LOCAL_WEBHOOKS: ${ALLOW_LOCAL_WEBHOOKS:-0}

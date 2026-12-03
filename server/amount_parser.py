@@ -43,7 +43,15 @@ def _to_int(raw) -> int | None:
     raw = raw.replace(".", "")
     if not raw.isdigit():
         return None
-    value = int(raw)
+    # isdigit() juga menerima digit Unicode non-desimal (mis.
+    # superscript "²" atau "①") yang ditolak int() dengan ValueError.
+    # Grup tangkap pola kustom bisa menangkap karakter itu dari teks
+    # notifikasi; tanpa penjaga ini ValueError lolos menjadi 500 dan
+    # event-nya menjadi racun yang diulang HP selamanya.
+    try:
+        value = int(raw)
+    except ValueError:
+        return None
     # Nominal pembayaran sah mulai Rp1 (terbukti: pembayaran uji Rp12
     # via DANA) s.d. batas wajar 15 digit (selaras services.MAX_AMOUNT);
     # angka raksasa dari teks notifikasi tidak boleh meluapi INTEGER

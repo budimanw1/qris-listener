@@ -96,10 +96,18 @@ def create_session(merchant_id: str) -> tuple[str, str]:
 def get_session(token: str | None):
     if not token:
         return None
+    # Operator instance: merchant dengan email OPERATOR_EMAIL bila
+    # diatur; bila tidak, merchant pertama yang terdaftar. Operator
+    # adalah satu-satunya akun yang boleh membaca data operator
+    # (mis. pesan kontak masuk).
     row = db.conn().execute(
-        "SELECT s.*, m.name AS merchant_name, m.email AS merchant_email "
+        "SELECT s.*, m.name AS merchant_name, m.email AS merchant_email, "
+        "(m.id = COALESCE("
+        "(SELECT id FROM merchants WHERE email=?), "
+        "(SELECT id FROM merchants "
+        "ORDER BY created_at ASC, rowid ASC LIMIT 1))) AS is_operator "
         "FROM sessions s JOIN merchants m ON m.id = s.merchant_id WHERE s.token=?",
-        (token,)).fetchone()
+        (os.environ.get("OPERATOR_EMAIL", ""), token)).fetchone()
     if row is None:
         return None
     if row["expires_at"] < db.now_ms():
