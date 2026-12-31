@@ -8,6 +8,11 @@ import { AUTH_HTML, DASHBOARD_HTML } from './dashboard.js';
 const PAIR_CODE_TTL_MS = 15 * 60 * 1000;
 const INVOICE_TTL_MS = 15 * 60 * 1000;
 const PAID_LATE_GRACE_MS = 60 * 60 * 1000;
+// Payable invoice yang sudah paid/cancelled dikarantina 24 jam: nominal
+// unik yang sama tidak boleh langsung dipakai invoice baru, karena
+// notifikasi pembayaran lama bisa datang terlambat/duplikat.
+const PAYABLE_QUARANTINE_MS = 24 * 3600 * 1000;
+const WEBHOOK_TIMEOUT_DEFAULT_MS = 10000;
 const DEVICE_ONLINE_WINDOW_MS = 7 * 60 * 1000;
 const SESSION_TTL_MS = 30 * 24 * 3600 * 1000;
 const MAX_AMOUNT = 999_999_999_999_999;
@@ -33,7 +38,7 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, merchant_id TEXT NOT NULL, name TEXT NOT NULL DEFAULT 'Perangkat', secret_ciphertext TEXT NOT NULL, device_hash TEXT, app_version TEXT, paired_at INTEGER NOT NULL, last_seen_at INTEGER, last_heartbeat TEXT, online_state INTEGER NOT NULL DEFAULT 0, revoked INTEGER NOT NULL DEFAULT 0)`,
   `CREATE INDEX IF NOT EXISTS idx_devices_merchant ON devices(merchant_id, revoked)`,
   `CREATE TABLE IF NOT EXISTS seen_signatures (device_id TEXT NOT NULL, signature TEXT NOT NULL, seen_at INTEGER NOT NULL, PRIMARY KEY (device_id, signature))`,
-  `CREATE TABLE IF NOT EXISTS invoices (id TEXT PRIMARY KEY, merchant_id TEXT NOT NULL, qris_id TEXT, amount INTEGER NOT NULL, unique_code INTEGER NOT NULL, payable INTEGER NOT NULL, description TEXT NOT NULL DEFAULT '', reference_id TEXT NOT NULL DEFAULT '', livemode INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, paid_event_id TEXT, paid_at INTEGER)`,
+  `CREATE TABLE IF NOT EXISTS invoices (id TEXT PRIMARY KEY, merchant_id TEXT NOT NULL, qris_id TEXT, amount INTEGER NOT NULL, unique_code INTEGER NOT NULL, payable INTEGER NOT NULL, description TEXT NOT NULL DEFAULT '', reference_id TEXT NOT NULL DEFAULT '', livemode INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'pending', created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, paid_event_id TEXT, paid_at INTEGER, status_changed_at INTEGER)`,
   `CREATE INDEX IF NOT EXISTS idx_invoices_match ON invoices(merchant_id, payable, status)`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_pending_payable_unique ON invoices(merchant_id, payable) WHERE status = 'pending'`,
   `CREATE INDEX IF NOT EXISTS idx_invoices_merchant_created ON invoices(merchant_id, created_at DESC)`,
@@ -56,6 +61,10 @@ export async function ensureSchema(env) {
     schemaReady.set(env.DB, (async () => {
       if (typeof env.DB.batch === 'function') await env.DB.batch(SCHEMA.map((sql) => env.DB.prepare(sql)));
       else for (const sql of SCHEMA) await env.DB.prepare(sql).run();
+      // Migrasi database lama: kolom karantina payable. Database baru
+      // sudah punya kolomnya dari CREATE TABLE, jadi abaikan duplikat.
+      try { await env.DB.prepare('ALTER TABLE invoices ADD COLUMN status_changed_at INTEGER').run(); }
+      catch (e) { if (!/duplicate column/i.test(String(e?.message || e))) throw e; }
     })().catch((e) => { schemaReady.delete(env.DB); throw e; }));
   }
   return schemaReady.get(env.DB);
@@ -66,7 +75,23 @@ export class ApiError extends Error {
 }
 const nowMs = () => Date.now();
 const iso = (ms) => ms ? new Date(ms).toISOString().replace(/\.\d{3}Z$/, 'Z') : null;
-const cleanText = (v, limit) => String(v ?? '').replace(/[\uD800-\uDFFF]/g, '\uFFFD').slice(0, limit);
+// Hanya surrogate yatim yang diganti U+FFFD; pasangan surrogate valid
+// (emoji dsb.) dipertahankan utuh, dan pemotongan per code point agar
+// emoji di batas limit tidak terbelah.
+export function cleanText(v, limit) {
+  const s = String(v ?? '');
+  let out = '';
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      const n = s.charCodeAt(i + 1);
+      if (n >= 0xdc00 && n <= 0xdfff) { out += s[i] + s[i + 1]; i++; }
+      else out += '\uFFFD';
+    } else if (c >= 0xdc00 && c <= 0xdfff) out += '\uFFFD';
+    else out += s[i];
+  }
+  return [...out].slice(0, limit).join('');
+}
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 function bytesToB64(bytes) { let s = ''; for (const b of bytes) s += String.fromCharCode(b); return btoa(s); }
@@ -152,16 +177,20 @@ function parseJson(raw) {
   try { const v = JSON.parse(raw); if (!v || typeof v !== 'object' || Array.isArray(v)) throw 0; return v; }
   catch { throw new ApiError(400, 'json_invalid'); }
 }
-async function rateLimit(env, key, limit, windowMs) {
+// Atomik satu statement: upsert bersyarat. Update hanya terjadi bila
+// jendela berganti atau count masih di bawah limit; meta.changes=0
+// berarti limit tercapai. Request bersamaan tidak bisa sama-sama
+// membaca count lama lalu lolos melewati limit.
+export async function rateLimit(env, key, limit, windowMs) {
   const now = nowMs(); const windowStart = Math.floor(now / windowMs) * windowMs;
-  const row = await env.DB.prepare('SELECT * FROM rate_limits WHERE key=?').bind(key).first();
-  if (!row || row.window_start !== windowStart) {
-    await env.DB.prepare(`INSERT INTO rate_limits(key,window_start,count) VALUES(?,?,1)
-      ON CONFLICT(key) DO UPDATE SET window_start=excluded.window_start,count=1`).bind(key, windowStart).run();
-    return;
-  }
-  if (row.count >= limit) throw new ApiError(429, 'rate_limited', 'Terlalu banyak request.');
-  await env.DB.prepare('UPDATE rate_limits SET count=count+1 WHERE key=? AND window_start=?').bind(key, windowStart).run();
+  const res = await env.DB.prepare(`INSERT INTO rate_limits(key,window_start,count) VALUES(?,?,1)
+    ON CONFLICT(key) DO UPDATE SET
+      window_start=excluded.window_start,
+      count=CASE WHEN rate_limits.window_start=excluded.window_start
+        THEN rate_limits.count+1 ELSE 1 END
+    WHERE rate_limits.window_start<>excluded.window_start
+       OR rate_limits.count<?`).bind(key, windowStart, limit).run();
+  if (!res.meta?.changes) throw new ApiError(429, 'rate_limited', 'Terlalu banyak request.');
 }
 const clientIp = (request) => request.headers.get('cf-connecting-ip') || request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
 
@@ -292,29 +321,117 @@ async function invoiceResource(env, row) {
     created_at: iso(b.createdAt), expires_at: iso(b.expiresAt), paid_at: iso(b.paidAt),
   };
 }
-function validateWebhookUrl(value) {
+function isPrivateIpv4(host) {
+  return /^(10\.|127\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.|192\.0\.0\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.|198\.1[89]\.|24\d\.|25[0-5]\.)/.test(host);
+}
+// Urai literal IPv6 (tanpa kurung siku) menjadi 8 grup 16-bit, atau null
+// bila tidak valid. Bentuk IPv4 tertanam (::ffff:127.0.0.1) didukung,
+// walau URL biasanya sudah menormalkannya ke heksadesimal.
+function parseIpv6(host) {
+  if (host.includes('%')) return null; // zone id tidak diterima
+  let text = host;
+  const lastColon = text.lastIndexOf(':');
+  const tail = text.slice(lastColon + 1);
+  if (tail.includes('.')) {
+    const parts = tail.split('.').map(Number);
+    if (parts.length !== 4 || parts.some((p) => !Number.isInteger(p) || p < 0 || p > 255)) return null;
+    const hi = ((parts[0] << 8) | parts[1]).toString(16);
+    const lo = ((parts[2] << 8) | parts[3]).toString(16);
+    text = `${text.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+  const halves = text.split('::');
+  if (halves.length > 2) return null;
+  const parseSide = (side) => (side === '' ? [] : side.split(':').map((g) => (/^[0-9a-f]{1,4}$/.test(g) ? parseInt(g, 16) : NaN)));
+  const left = parseSide(halves[0]);
+  const right = halves.length === 2 ? parseSide(halves[1]) : [];
+  if ([...left, ...right].some((g) => Number.isNaN(g))) return null;
+  if (halves.length === 1) return left.length === 8 ? left : null;
+  if (left.length + right.length > 7) return null;
+  return [...left, ...Array(8 - left.length - right.length).fill(0), ...right];
+}
+function isPrivateIpv6(g) {
+  if (g.every((x) => x === 0)) return true; // :: tidak ditentukan
+  if (g.slice(0, 7).every((x) => x === 0) && g[7] === 1) return true; // ::1 loopback
+  if ((g[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local
+  if ((g[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((g[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  if (g[0] === 0x2001 && g[1] === 0x0db8) return true; // dokumentasi
+  // IPv4-mapped ::ffff:a.b.c.d dan IPv4-compatible ::a.b.c.d: nilai
+  // IPv4 tertanamnya yang menentukan privat/publik.
+  if (g.slice(0, 5).every((x) => x === 0) && (g[5] === 0xffff || g[5] === 0)) {
+    return isPrivateIpv4(`${g[6] >> 8}.${g[6] & 0xff}.${g[7] >> 8}.${g[7] & 0xff}`);
+  }
+  return false;
+}
+export function validateWebhookUrl(value) {
   let url; try { url = new URL(String(value || '')); } catch { throw new ApiError(400, 'webhook_url_invalid'); }
-  const host = url.hostname.toLowerCase();
-  const privateIp = /^(10\.|127\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)/.test(host) || host === '::1' || host.startsWith('fc') || host.startsWith('fd') || host.startsWith('fe80');
-  if (url.protocol !== 'https:' || url.username || url.password || host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal') || privateIp) {
+  const rawHost = url.hostname.toLowerCase();
+  let blocked = false;
+  if (rawHost.startsWith('[') && rawHost.endsWith(']')) {
+    // Literal IPv6: periksa grupnya, bukan awalan teksnya, agar domain
+    // seperti fda.gov tidak ikut tertolak.
+    const groups = parseIpv6(rawHost.slice(1, -1));
+    blocked = !groups || isPrivateIpv6(groups);
+  } else {
+    const host = rawHost.replace(/\.$/, '');
+    blocked = host === 'localhost' || host.endsWith('.local') || host.endsWith('.internal') || isPrivateIpv4(host);
+  }
+  if (url.protocol !== 'https:' || url.username || url.password || blocked) {
     throw new ApiError(400, 'webhook_url_invalid', 'URL webhook harus HTTPS publik.');
   }
   return url.toString();
 }
+// Idempoten untuk event per-invoice (paid/expired/cancelled) dan per
+// event listener (unmatched): ID event dan ID delivery diturunkan
+// deterministik, insert memakai OR IGNORE. Memanggil ulang fungsi ini
+// (retry event yang sama, race duplikat, crash setelah invoice paid
+// tetapi sebelum delivery dibuat) memastikan delivery ada tanpa
+// menggandakannya, termasuk untuk baris lama ber-ID acak.
 async function recordEvent(env, merchantId, type, livemode, data, invoiceId = null) {
-  const eventId = `evt_${uuid()}`; const createdAt = nowMs();
-  const payloadObject = { id: eventId, type, livemode: Boolean(livemode), created_at: iso(createdAt), data };
+  let existing = null;
+  if (invoiceId || data?.event_id) {
+    const { results } = await env.DB.prepare(`SELECT * FROM api_events
+      WHERE merchant_id=? AND type=? ORDER BY created_at DESC LIMIT 50`).bind(merchantId, type).all();
+    existing = results.find((r) => {
+      try {
+        const d = JSON.parse(r.data);
+        return invoiceId ? d?.invoice?.id === invoiceId : d?.event_id === data.event_id;
+      } catch { return false; }
+    }) || null;
+  }
+  let eventId; let createdAt; let payloadObject;
+  if (existing) {
+    eventId = existing.id; createdAt = existing.created_at;
+    payloadObject = { id: eventId, type, livemode: Boolean(existing.livemode), created_at: iso(createdAt), data: JSON.parse(existing.data) };
+  } else {
+    const seed = invoiceId ? `${type}:${invoiceId}` : (data?.event_id ? `${type}:${data.event_id}` : null);
+    eventId = seed ? `evt_${(await sha256Hex(seed)).slice(0, 32)}` : `evt_${uuid()}`;
+    createdAt = nowMs();
+    payloadObject = { id: eventId, type, livemode: Boolean(livemode), created_at: iso(createdAt), data };
+    await env.DB.prepare('INSERT OR IGNORE INTO api_events(id,merchant_id,type,livemode,data,created_at) VALUES(?,?,?,?,?,?)')
+      .bind(eventId, merchantId, type, livemode ? 1 : 0, JSON.stringify(data), createdAt).run();
+    // Bila race, baris pemenang yang dipakai agar payload konsisten.
+    const stored = await env.DB.prepare('SELECT * FROM api_events WHERE id=?').bind(eventId).first();
+    if (stored && stored.created_at !== createdAt) {
+      createdAt = stored.created_at;
+      payloadObject = { id: eventId, type, livemode: Boolean(stored.livemode), created_at: iso(createdAt), data: JSON.parse(stored.data) };
+    }
+  }
   const payload = JSON.stringify(payloadObject);
-  await env.DB.prepare('INSERT INTO api_events(id,merchant_id,type,livemode,data,created_at) VALUES(?,?,?,?,?,?)')
-    .bind(eventId, merchantId, type, livemode ? 1 : 0, JSON.stringify(data), createdAt).run();
   const { results: endpoints } = await env.DB.prepare('SELECT * FROM webhook_endpoints WHERE merchant_id=? ORDER BY created_at').bind(merchantId).all();
   for (const endpoint of endpoints) {
     const filters = String(endpoint.events || '*').split(',').map((s) => s.trim());
     if (!filters.includes('*') && !filters.includes(type)) continue;
-    await env.DB.prepare(`INSERT INTO webhook_deliveries
+    if (invoiceId) {
+      const legacy = await env.DB.prepare(`SELECT id FROM webhook_deliveries
+        WHERE endpoint_id=? AND invoice_id=? AND event_type=? LIMIT 1`).bind(endpoint.id, invoiceId, type).first();
+      if (legacy) continue;
+    }
+    const deliveryId = (await sha256Hex(`${eventId}:${endpoint.id}`)).slice(0, 32);
+    await env.DB.prepare(`INSERT OR IGNORE INTO webhook_deliveries
       (id,merchant_id,endpoint_id,invoice_id,event_type,url,payload,status,next_retry_at,created_at)
       VALUES(?,?,?,?,?,?,?,'pending',?,?)`)
-      .bind(uuid(), merchantId, endpoint.id, invoiceId, type, endpoint.url, payload, createdAt, createdAt).run();
+      .bind(deliveryId, merchantId, endpoint.id, invoiceId, type, endpoint.url, payload, createdAt, createdAt).run();
   }
   return payloadObject;
 }
@@ -323,7 +440,7 @@ async function expireInvoices(env, merchantId) {
   const { results } = await env.DB.prepare(`SELECT * FROM invoices WHERE merchant_id=? AND status='pending' AND expires_at<?`)
     .bind(merchantId, now).all();
   for (const row of results) {
-    const res = await env.DB.prepare(`UPDATE invoices SET status='expired' WHERE id=? AND status='pending'`).bind(row.id).run();
+    const res = await env.DB.prepare(`UPDATE invoices SET status='expired',status_changed_at=? WHERE id=? AND status='pending'`).bind(now, row.id).run();
     if (res.meta?.changes) {
       const fresh = await env.DB.prepare('SELECT * FROM invoices WHERE id=?').bind(row.id).first();
       await recordEvent(env, merchantId, 'payment.expired', fresh.livemode, { invoice: await invoiceJson(env, fresh) }, row.id);
@@ -347,6 +464,9 @@ async function createInvoice(env, merchantId, input) {
       .bind(merchantId).first();
   }
   if (input.expected_nmid && (!qris || qris.nmid !== input.expected_nmid)) throw new ApiError(400, 'nmid_mismatch');
+  // Tanpa akun QRIS yang bisa dipakai, invoice tidak punya QR untuk
+  // dibayar: tolak jujur, jangan buat invoice ber-qr_string kosong.
+  if (!qris) throw new ApiError(409, 'qris_not_configured', 'Akun QRIS belum ditambahkan. Tambahkan payload QRIS statis merchant dulu sebelum membuat invoice.');
   if (input.require_detection) {
     const online = await env.DB.prepare('SELECT 1 AS ok FROM devices WHERE merchant_id=? AND revoked=0 AND last_seen_at>=? LIMIT 1')
       .bind(merchantId, nowMs() - DEVICE_ONLINE_WINDOW_MS).first();
@@ -361,8 +481,11 @@ async function createInvoice(env, merchantId, input) {
   const now = nowMs();
   for (let attempt = 0; attempt < 100; attempt++) {
     const { results } = await env.DB.prepare(`SELECT payable FROM invoices WHERE merchant_id=?
-      AND (status='pending' OR (status='expired' AND expires_at>=?))`)
-      .bind(merchantId, now - PAID_LATE_GRACE_MS).all();
+      AND (status='pending'
+        OR (status='expired' AND expires_at>=?)
+        OR (status IN ('paid','cancelled')
+          AND COALESCE(status_changed_at,paid_at,expires_at,created_at)>=?))`)
+      .bind(merchantId, now - PAID_LATE_GRACE_MS, now - PAYABLE_QUARANTINE_MS).all();
     const used = new Set(results.map((r) => r.payable));
     let unique = null;
     for (let code = 1; code < 1000; code++) if (code % 100 !== 0 && !used.has(amount + code)) { unique = code; break; }
@@ -381,20 +504,59 @@ async function createInvoice(env, merchantId, input) {
   throw new ApiError(409, 'unique_code_exhausted');
 }
 async function markInvoicePaid(env, merchantId, invoiceId, eventId) {
-  const res = await env.DB.prepare(`UPDATE invoices SET status='paid',paid_event_id=?,paid_at=?
+  const now = nowMs();
+  const res = await env.DB.prepare(`UPDATE invoices SET status='paid',paid_event_id=?,paid_at=?,status_changed_at=?
     WHERE id=? AND merchant_id=? AND status IN ('pending','expired')`)
-    .bind(eventId, nowMs(), invoiceId, merchantId).run();
-  if (!res.meta?.changes) return false;
-  const row = await env.DB.prepare('SELECT * FROM invoices WHERE id=?').bind(invoiceId).first();
+    .bind(eventId, now, now, invoiceId, merchantId).run();
+  const row = await env.DB.prepare('SELECT * FROM invoices WHERE id=? AND merchant_id=?').bind(invoiceId, merchantId).first();
+  if (!row || row.status !== 'paid') return false;
+  // Sudah paid pun (retry manual setelah crash di tengah jalan) webhook
+  // payment.paid dipastikan ada lewat recordEvent yang idempoten.
   await recordEvent(env, merchantId, 'payment.paid', row.livemode, { invoice: await invoiceJson(env, row) }, invoiceId);
   return true;
+}
+// Rekonsiliasi baris event yang sudah ada (retry Android, race
+// duplikat, atau crash setelah invoice paid tetapi sebelum webhook
+// tercatat): pastikan webhook payment.paid/payment.unmatched benar-
+// benar ada, dan jangan pernah melaporkan unmatched bila invoice
+// ternyata paid oleh event ini.
+async function reconcileExistingEvent(env, device, clientId, eventId, existing) {
+  const paidInvoice = await env.DB.prepare(`SELECT * FROM invoices
+    WHERE merchant_id=? AND paid_event_id=? AND status='paid'`).bind(device.merchant_id, eventId).first();
+  if (paidInvoice) {
+    const outcome = existing.outcome === 'paid_late' || (paidInvoice.paid_at && paidInvoice.expires_at < paidInvoice.paid_at) ? 'paid_late' : 'paid';
+    if (existing.outcome !== outcome || existing.invoice_id !== paidInvoice.id) {
+      await env.DB.prepare('UPDATE events SET outcome=?,invoice_id=? WHERE id=?')
+        .bind(outcome, paidInvoice.id, eventId).run();
+    }
+    await recordEvent(env, device.merchant_id, 'payment.paid', true,
+      { invoice: await invoiceJson(env, paidInvoice) }, paidInvoice.id);
+    return { id: clientId, outcome, amount: existing.amount ?? paidInvoice.payable };
+  }
+  if ((existing.outcome === 'paid' || existing.outcome === 'paid_late') && existing.invoice_id) {
+    const invoice = await env.DB.prepare('SELECT * FROM invoices WHERE id=? AND merchant_id=?')
+      .bind(existing.invoice_id, device.merchant_id).first();
+    if (invoice && invoice.status === 'paid') {
+      await recordEvent(env, device.merchant_id, 'payment.paid', true,
+        { invoice: await invoiceJson(env, invoice) }, invoice.id);
+    }
+  } else if (existing.outcome === 'unmatched') {
+    await recordEvent(env, device.merchant_id, 'payment.unmatched', true,
+      { amount: existing.amount, pkg: existing.pkg, event_id: eventId });
+  }
+  return { id: clientId, outcome: existing.outcome, amount: existing.amount };
 }
 async function processListenerEvent(env, device, ev) {
   const clientId = String(ev.id || uuid());
   const safeId = /^[A-Za-z0-9._-]{1,128}$/.test(clientId) ? clientId : uuid();
   const eventId = `${device.merchant_id}:${safeId}`;
-  const existing = await env.DB.prepare('SELECT outcome,amount FROM events WHERE id=?').bind(eventId).first();
-  if (existing) return { id: clientId, outcome: existing.outcome, amount: existing.amount };
+  const existing = await env.DB.prepare('SELECT * FROM events WHERE id=?').bind(eventId).first();
+  if (existing) return reconcileExistingEvent(env, device, clientId, eventId, existing);
+  // postedAt diurai SEBELUM matching: notifikasi hanya boleh membayar
+  // invoice yang sudah dibuat saat notifikasi itu muncul. postedAt
+  // hilang/tidak valid berarti tidak bisa dibuktikan, jadi tidak match.
+  let postedAt = ev.postedAt;
+  if (!Number.isSafeInteger(postedAt) || postedAt <= 0 || postedAt > nowMs() + 7 * 86400000) postedAt = null;
   const pkg = cleanText(ev.pkg || '', 128);
   const combined = ['title', 'text', 'bigText', 'subText', 'lines'].map((k) => String(ev[k] || '')).join(' ');
   const template = await env.DB.prepare('SELECT pattern FROM parser_templates WHERE merchant_id=? AND pkg=?')
@@ -404,24 +566,35 @@ async function processListenerEvent(env, device, ev) {
   let outcome = 'ignored'; let invoiceId = null; let matchedInvoice = null;
   if (merchantPackages(merchant).includes(pkg)) {
     if (amount === null) outcome = 'invalid';
+    else if (postedAt === null) outcome = 'unmatched';
     else {
       const now = nowMs();
       const row = await env.DB.prepare(`SELECT * FROM invoices WHERE merchant_id=? AND payable=? AND livemode=1
+        AND created_at<=?
         AND (status='pending' OR (status='expired' AND expires_at>=?))
         ORDER BY (status='expired'),created_at LIMIT 1`)
-        .bind(device.merchant_id, amount, now - PAID_LATE_GRACE_MS).first();
+        .bind(device.merchant_id, amount, postedAt, now - PAID_LATE_GRACE_MS).first();
       if (!row) outcome = 'unmatched';
       else {
         const late = row.expires_at < now;
-        const res = await env.DB.prepare(`UPDATE invoices SET status='paid',paid_event_id=?,paid_at=?
-          WHERE id=? AND status IN ('pending','expired')`).bind(eventId, now, row.id).run();
+        const res = await env.DB.prepare(`UPDATE invoices SET status='paid',paid_event_id=?,paid_at=?,status_changed_at=?
+          WHERE id=? AND status IN ('pending','expired')`).bind(eventId, now, now, row.id).run();
         if (res.meta?.changes) { outcome = late ? 'paid_late' : 'paid'; invoiceId = row.id; matchedInvoice = row; }
         else outcome = 'unmatched';
       }
     }
+    if (outcome === 'unmatched') {
+      // Race duplikat / crash setelah paid: invoice mungkin sudah paid
+      // oleh event yang sama persis ini. Itu paid, bukan unmatched,
+      // dan webhook unmatched tidak boleh dikirim.
+      const paidInvoice = await env.DB.prepare(`SELECT * FROM invoices
+        WHERE merchant_id=? AND paid_event_id=? AND status='paid'`).bind(device.merchant_id, eventId).first();
+      if (paidInvoice) {
+        outcome = paidInvoice.paid_at && paidInvoice.expires_at < paidInvoice.paid_at ? 'paid_late' : 'paid';
+        invoiceId = paidInvoice.id; matchedInvoice = paidInvoice;
+      }
+    }
   }
-  let postedAt = ev.postedAt;
-  if (!Number.isSafeInteger(postedAt) || postedAt < 0 || postedAt > nowMs() + 7 * 86400000) postedAt = null;
   try {
     await env.DB.prepare(`INSERT INTO events
       (id,device_id,merchant_id,pkg,title,text,big_text,sub_text,lines,group_summary,posted_at,received_at,amount,outcome,invoice_id)
@@ -431,8 +604,8 @@ async function processListenerEvent(env, device, ev) {
         ev.bigText == null ? null : cleanText(ev.bigText, 2000), ev.subText == null ? null : cleanText(ev.subText, 2000),
         ev.lines == null ? null : cleanText(ev.lines, 2000), ev.groupSummary ? 1 : 0, postedAt, nowMs(), amount, outcome, invoiceId).run();
   } catch (e) {
-    const duplicate = await env.DB.prepare('SELECT outcome,amount FROM events WHERE id=?').bind(eventId).first();
-    if (duplicate) return { id: clientId, outcome: duplicate.outcome, amount: duplicate.amount };
+    const duplicate = await env.DB.prepare('SELECT * FROM events WHERE id=?').bind(eventId).first();
+    if (duplicate) return reconcileExistingEvent(env, device, clientId, eventId, duplicate);
     throw e;
   }
   if (matchedInvoice && invoiceId) {
@@ -511,6 +684,9 @@ function sessionCookie(token, request) {
   return `qris_session=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL_MS / 1000}${secure}`;
 }
 async function registerMerchant(env, request, data) {
+  // Selalu rate-limited, termasuk bootstrap merchant pertama, agar
+  // SETUP_TOKEN dan pendaftaran tidak bisa ditebak beruntun.
+  await rateLimit(env, `register:${clientIp(request)}`, 5, 15 * 60 * 1000);
   const name = cleanText(data.name || '', 100).trim();
   const email = cleanText(data.email || '', 254).trim().toLowerCase();
   const password = String(data.password || '');
@@ -518,6 +694,14 @@ async function registerMerchant(env, request, data) {
   const allow = String(env.ALLOW_REGISTRATION || '0') === '1';
   const existing = await env.DB.prepare('SELECT id FROM merchants LIMIT 1').first();
   if (existing && !allow) throw new ApiError(403, 'registration_closed');
+  if (!existing && env.SETUP_TOKEN) {
+    // Bootstrap: siapa pun yang menemukan URL Worker lebih dulu tidak
+    // boleh merebut merchant pertama bila pemilik memasang SETUP_TOKEN.
+    const supplied = String(data.setup_token || data.setupToken || request.headers.get('x-setup-token') || '');
+    if (!supplied || !timingSafeEqual(supplied, String(env.SETUP_TOKEN))) {
+      throw new ApiError(403, 'setup_token_invalid', 'Kode setup wajib dan harus cocok untuk mendaftarkan merchant pertama.');
+    }
+  }
   const id = uuid(); const apiKey = `qris_${randomToken(32)}`; const now = nowMs();
   try {
     await env.DB.prepare(`INSERT INTO merchants
@@ -552,74 +736,108 @@ async function loginMerchant(env, request, data) {
 }
 
 // ---------- Webhook delivery ----------
+// Tidak pernah throw: payload rusak, decrypt gagal, URL tidak valid,
+// fetch gagal/timeout semuanya menjadi hasil {status:0,error} agar
+// satu delivery buruk tidak memblokir antrean scheduled.
 async function deliverWebhook(env, row, fetchImpl = fetch) {
-  const endpoint = row.endpoint_id
-    ? await env.DB.prepare('SELECT * FROM webhook_endpoints WHERE id=?').bind(row.endpoint_id).first() : null;
-  if (!endpoint) return { status: 0, error: 'endpoint_not_found' };
-  let url;
-  try { url = validateWebhookUrl(row.url); } catch { return { status: 0, error: 'webhook_url_invalid' }; }
-  const payload = JSON.parse(row.payload);
-  const eventId = payload.id || row.id;
-  const ts = String(Math.floor(nowMs() / 1000));
-  const secrets = [dec.decode(await decryptSecret(env, endpoint.secret_ciphertext))];
-  if (endpoint.secret_prev_ciphertext && endpoint.secret_prev_expires > nowMs()) {
-    secrets.push(dec.decode(await decryptSecret(env, endpoint.secret_prev_ciphertext)));
-  }
-  const signatures = [];
-  for (const secret of secrets) {
-    const key = secret.startsWith('whsec_') ? b64ToBytes(secret.slice(6)) : enc.encode(secret);
-    signatures.push(`v1,${bytesToB64(await hmacBytes(key, `${eventId}.${ts}.${row.payload}`))}`);
-  }
-  const legacy = hex(await hmacBytes(enc.encode(secrets[0]), `${ts}.${row.payload}`));
   try {
-    const response = await fetchImpl(url, {
-      method: 'POST', redirect: 'manual',
-      headers: {
-        'content-type': 'application/json', 'user-agent': 'QRISListener-Webhooks/1',
-        'webhook-id': eventId, 'webhook-timestamp': ts, 'webhook-signature': signatures.join(' '),
-        'x-kq-timestamp': ts, 'x-kq-signature': legacy,
-      },
-      body: row.payload,
-    });
-    return { status: response.status, error: response.status >= 200 && response.status < 300 ? '' : `HTTP ${response.status}` };
+    const endpoint = row.endpoint_id
+      ? await env.DB.prepare('SELECT * FROM webhook_endpoints WHERE id=?').bind(row.endpoint_id).first() : null;
+    if (!endpoint) return { status: 0, error: 'endpoint_not_found' };
+    let url;
+    try { url = validateWebhookUrl(row.url); } catch { return { status: 0, error: 'webhook_url_invalid' }; }
+    let payload;
+    try { payload = JSON.parse(row.payload); } catch { return { status: 0, error: 'payload_invalid' }; }
+    const eventId = payload.id || row.id;
+    const ts = String(Math.floor(nowMs() / 1000));
+    const secrets = [dec.decode(await decryptSecret(env, endpoint.secret_ciphertext))];
+    if (endpoint.secret_prev_ciphertext && endpoint.secret_prev_expires > nowMs()) {
+      secrets.push(dec.decode(await decryptSecret(env, endpoint.secret_prev_ciphertext)));
+    }
+    const signatures = [];
+    for (const secret of secrets) {
+      const key = secret.startsWith('whsec_') ? b64ToBytes(secret.slice(6)) : enc.encode(secret);
+      signatures.push(`v1,${bytesToB64(await hmacBytes(key, `${eventId}.${ts}.${row.payload}`))}`);
+    }
+    const legacy = hex(await hmacBytes(enc.encode(secrets[0]), `${ts}.${row.payload}`));
+    const timeoutMs = Math.max(10, Math.min(30000, Number(env.WEBHOOK_TIMEOUT_MS) || WEBHOOK_TIMEOUT_DEFAULT_MS));
+    const controller = new AbortController();
+    let raceTimer;
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const fetchPromise = Promise.resolve(fetchImpl(url, {
+        method: 'POST', redirect: 'manual', signal: controller.signal,
+        headers: {
+          'content-type': 'application/json', 'user-agent': 'QRISListener-Webhooks/1',
+          'webhook-id': eventId, 'webhook-timestamp': ts, 'webhook-signature': signatures.join(' '),
+          'x-kq-timestamp': ts, 'x-kq-signature': legacy,
+        },
+        body: row.payload,
+      }));
+      fetchPromise.catch(() => {}); // jangan jadi unhandled rejection setelah timeout
+      const response = await Promise.race([
+        fetchPromise,
+        new Promise((_, reject) => { raceTimer = setTimeout(() => reject(new Error('webhook_timeout')), timeoutMs); }),
+      ]);
+      return { status: response.status, error: response.status >= 200 && response.status < 300 ? '' : `HTTP ${response.status}` };
+    } catch (e) {
+      const timedOut = e?.message === 'webhook_timeout' || e?.name === 'AbortError';
+      return { status: 0, error: timedOut ? 'webhook_timeout' : cleanText(e?.message || 'fetch_failed', 200) };
+    } finally { clearTimeout(timer); clearTimeout(raceTimer); }
   } catch (e) {
-    return { status: 0, error: cleanText(e?.message || 'fetch_failed', 200) };
+    return { status: 0, error: cleanText(e?.code || e?.message || 'delivery_failed', 200) };
+  }
+}
+async function finishDelivery(env, row, result) {
+  const attempts = row.attempts + 1;
+  if (result.status >= 200 && result.status < 300) {
+    await env.DB.prepare(`UPDATE webhook_deliveries SET status='delivered',status_code=?,attempts=?,error='',delivered_at=?,claimed_at=NULL WHERE id=?`)
+      .bind(result.status, attempts, nowMs(), row.id).run();
+  } else if (attempts > RETRY_DELAYS_MS.length) {
+    await env.DB.prepare(`UPDATE webhook_deliveries SET status='failed',status_code=?,attempts=?,error=?,claimed_at=NULL WHERE id=?`)
+      .bind(result.status, attempts, result.error, row.id).run();
+  } else {
+    await env.DB.prepare(`UPDATE webhook_deliveries SET status='pending',status_code=?,attempts=?,error=?,next_retry_at=?,claimed_at=NULL WHERE id=?`)
+      .bind(result.status, attempts, result.error, nowMs() + RETRY_DELAYS_MS[attempts - 1], row.id).run();
   }
 }
 export async function runScheduled(env, fetchImpl = fetch) {
   await ensureSchema(env);
   const now = nowMs();
   const { results: merchants } = await env.DB.prepare('SELECT id FROM merchants').all();
-  for (const merchant of merchants) await expireInvoices(env, merchant.id);
+  for (const merchant of merchants) {
+    try { await expireInvoices(env, merchant.id); }
+    catch (e) { console.error('qris-listener expire gagal', merchant.id, e?.message || e); }
+  }
   await env.DB.prepare(`UPDATE webhook_deliveries SET status='pending',claimed_at=NULL
     WHERE status='sending' AND claimed_at<?`).bind(now - 5 * 60 * 1000).run();
   const { results: due } = await env.DB.prepare(`SELECT * FROM webhook_deliveries
     WHERE status='pending' AND next_retry_at<=? ORDER BY next_retry_at LIMIT 20`).bind(now).all();
   for (const row of due) {
-    const claim = await env.DB.prepare(`UPDATE webhook_deliveries SET status='sending',claimed_at=?
-      WHERE id=? AND status='pending'`).bind(nowMs(), row.id).run();
-    if (!claim.meta?.changes) continue;
-    const result = await deliverWebhook(env, row, fetchImpl);
-    const attempts = row.attempts + 1;
-    if (result.status >= 200 && result.status < 300) {
-      await env.DB.prepare(`UPDATE webhook_deliveries SET status='delivered',status_code=?,attempts=?,error='',delivered_at=?,claimed_at=NULL WHERE id=?`)
-        .bind(result.status, attempts, nowMs(), row.id).run();
-    } else if (attempts > RETRY_DELAYS_MS.length) {
-      await env.DB.prepare(`UPDATE webhook_deliveries SET status='failed',status_code=?,attempts=?,error=?,claimed_at=NULL WHERE id=?`)
-        .bind(result.status, attempts, result.error, row.id).run();
-    } else {
-      await env.DB.prepare(`UPDATE webhook_deliveries SET status='pending',status_code=?,attempts=?,error=?,next_retry_at=?,claimed_at=NULL WHERE id=?`)
-        .bind(result.status, attempts, result.error, nowMs() + RETRY_DELAYS_MS[attempts - 1], row.id).run();
+    // Catch per delivery: kegagalan satu baris (parse/decrypt/DB)
+    // dicatat sebagai retry baris itu saja, antrean lain jalan terus.
+    try {
+      const claim = await env.DB.prepare(`UPDATE webhook_deliveries SET status='sending',claimed_at=?
+        WHERE id=? AND status='pending'`).bind(nowMs(), row.id).run();
+      if (!claim.meta?.changes) continue;
+      const result = await deliverWebhook(env, row, fetchImpl);
+      await finishDelivery(env, row, result);
+    } catch (e) {
+      console.error('qris-listener delivery gagal', row.id, e?.message || e);
+      try { await finishDelivery(env, row, { status: 0, error: cleanText(e?.message || 'delivery_failed', 200) }); }
+      catch { /* baris sending akan dipulihkan run berikutnya */ }
     }
   }
   const { results: devices } = await env.DB.prepare('SELECT * FROM devices WHERE revoked=0').all();
   for (const device of devices) {
-    const online = device.last_seen_at && device.last_seen_at >= now - DEVICE_ONLINE_WINDOW_MS ? 1 : 0;
-    if (online !== device.online_state) {
-      await env.DB.prepare('UPDATE devices SET online_state=? WHERE id=?').bind(online, device.id).run();
-      await recordEvent(env, device.merchant_id, online ? 'device.online' : 'device.offline', true,
-        { device: { id: device.id, name: device.name, online: Boolean(online) } });
-    }
+    try {
+      const online = device.last_seen_at && device.last_seen_at >= now - DEVICE_ONLINE_WINDOW_MS ? 1 : 0;
+      if (online !== device.online_state) {
+        await env.DB.prepare('UPDATE devices SET online_state=? WHERE id=?').bind(online, device.id).run();
+        await recordEvent(env, device.merchant_id, online ? 'device.online' : 'device.offline', true,
+          { device: { id: device.id, name: device.name, online: Boolean(online) } });
+      }
+    } catch (e) { console.error('qris-listener status perangkat gagal', device.id, e?.message || e); }
   }
   await env.DB.prepare('DELETE FROM seen_signatures WHERE seen_at<?').bind(now - 30 * 86400000).run();
   await env.DB.prepare('DELETE FROM idempotency_keys WHERE created_at<?').bind(now - 7 * 86400000).run();
@@ -898,10 +1116,12 @@ async function merchantApiRoutes(env, request, path, raw, url) {
   }
   const cancel = path.match(/^\/api\/v2\/invoices\/([^/]+)\/cancel$/);
   if (cancel && method === 'POST') {
-    const res = await env.DB.prepare(`UPDATE invoices SET status='cancelled' WHERE id=? AND merchant_id=? AND status='pending'`)
-      .bind(cancel[1], merchant.id).run();
-    if (!res.meta?.changes) throw new ApiError(404, 'invoice_not_found');
-    const row = await env.DB.prepare('SELECT * FROM invoices WHERE id=?').bind(cancel[1]).first();
+    await env.DB.prepare(`UPDATE invoices SET status='cancelled',status_changed_at=? WHERE id=? AND merchant_id=? AND status='pending'`)
+      .bind(nowMs(), cancel[1], merchant.id).run();
+    const row = await env.DB.prepare('SELECT * FROM invoices WHERE id=? AND merchant_id=?').bind(cancel[1], merchant.id).first();
+    // Retry cancel yang sudah cancelled tetap sukses dan memastikan
+    // webhook payment.cancelled ada (recordEvent idempoten).
+    if (!row || row.status !== 'cancelled') throw new ApiError(404, 'invoice_not_found');
     await recordEvent(env, merchant.id, 'payment.cancelled', row.livemode, { invoice: await invoiceJson(env, row) }, row.id);
     return json(await invoiceResource(env, row));
   }

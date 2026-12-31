@@ -34,7 +34,20 @@ invoice, dan event.
   32 byte). Tanpa secret ini pairing dan pembuatan webhook ditolak 503.
 - Request Android ditandatangani HMAC-SHA256, jendela timestamp 300 detik,
   signature yang sama tidak bisa dipakai ulang.
-- URL webhook harus HTTPS publik; redirect tidak diikuti.
+- URL webhook harus HTTPS publik (literal IPv6 privat/loopback/
+  link-local/unique-local dan IPv4-mapped privat ditolak; domain publik
+  seperti fda.gov diterima); redirect tidak diikuti. Fetch webhook
+  dibatasi timeout 10 detik.
+- Pendaftaran selalu rate-limited. Bila secret `SETUP_TOKEN` dipasang,
+  merchant pertama hanya bisa didaftarkan dengan kode setup yang cocok.
+- Invoice ditolak (`409 qris_not_configured`) bila belum ada akun QRIS
+  yang bisa dipakai. Payable invoice paid/cancelled dikarantina 24 jam
+  sebelum nominal uniknya boleh dipakai ulang, dan notifikasi hanya
+  membayar invoice yang `created_at`-nya tidak lebih baru dari
+  `postedAt` notifikasi.
+- Webhook `payment.paid` idempoten: retry event listener yang sama
+  memastikan delivery ada tanpa menggandakannya, dan race duplikat
+  tidak mengirim `payment.unmatched` untuk invoice yang sudah paid.
 
 Kehilangan `QRIS_SECRET_ENCRYPTION_KEY` berarti secret perangkat dan
 webhook lama tidak dapat didekripsi. Simpan salinannya di password manager,
@@ -59,8 +72,10 @@ webhook, expiry invoice, status perangkat, dan retensi.
 
 Setelah deploy:
 
-1. Buka URL Worker, daftar merchant pertama. Pendaftaran otomatis tertutup
-   sesudahnya selama `ALLOW_REGISTRATION=0`.
+1. Pasang secret `SETUP_TOKEN` (`npx wrangler secret put SETUP_TOKEN`),
+   lalu buka URL Worker dan daftar merchant pertama dengan kode setup
+   itu. Pendaftaran otomatis tertutup sesudahnya selama
+   `ALLOW_REGISTRATION=0`.
 2. Tambahkan payload QRIS statis merchant.
 3. Buat webhook ke
    `https://bereskonten.pages.dev/webhooks/qris-listener` dengan event

@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS invoices (
   description TEXT NOT NULL DEFAULT '', reference_id TEXT NOT NULL DEFAULT '',
   livemode INTEGER NOT NULL DEFAULT 1, status TEXT NOT NULL DEFAULT 'pending',
   created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL,
-  paid_event_id TEXT, paid_at INTEGER
+  paid_event_id TEXT, paid_at INTEGER, status_changed_at INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_invoices_match ON invoices(merchant_id, payable, status);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_invoices_pending_payable_unique

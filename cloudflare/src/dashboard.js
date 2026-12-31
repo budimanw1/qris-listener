@@ -21,6 +21,7 @@ const show=(v)=>{out.hidden=false;out.textContent=typeof v==='string'?v:JSON.str
 const MESSAGES={
  registration_invalid:'Isi nama, email yang valid, dan kata sandi minimal 10 karakter.',
  registration_closed:'Pendaftaran merchant sudah ditutup. Silakan masuk dengan akun merchant yang ada.',
+ setup_token_invalid:'Kode setup salah atau belum diisi. Isi kode setup dari pemilik server, lalu coba lagi.',
  email_registered:'Email ini sudah terdaftar. Silakan masuk.',
  login_invalid:'Email atau kata sandi salah, atau merchant belum terdaftar. Daftar dulu bila belum punya akun.',
  rate_limited:'Terlalu banyak percobaan. Tunggu sebentar lalu coba lagi.',
@@ -42,7 +43,8 @@ async function busy(button,label,fn){
 $('registerForm').addEventListener('submit',(event)=>{
  event.preventDefault();
  busy($('registerButton'),'Mendaftar…',async()=>{
-  const d=await api('/api/merchant/register',{name:$('regName').value.trim(),email:$('regEmail').value.trim(),password:$('regPassword').value});
+  const setupToken=$('regSetupToken').value.trim();
+  const d=await api('/api/merchant/register',{name:$('regName').value.trim(),email:$('regEmail').value.trim(),password:$('regPassword').value,...(setupToken?{setup_token:setupToken}:{})});
   show({pesan:'Merchant terdaftar. Simpan API key ini sekarang, hanya ditampilkan sekali.',merchant:d.merchant,api_key:d.api_key});
   const b=document.createElement('button');b.type='button';b.textContent='Sudah menyimpan API key — buka dashboard';
   b.addEventListener('click',()=>location.reload());document.body.appendChild(b);b.focus();
@@ -90,7 +92,12 @@ async function busy(button,label,fn){
  finally{button.textContent=original;setReady(true)}
 }
 async function loadAll(){
- show({me:await api('/api/merchant/me'),qris:await api('/api/merchant/qris'),devices:await api('/api/merchant/devices'),webhooks:await api('/api/merchant/webhooks'),invoices:await api('/api/merchant/invoices')});
+ const sections=[['me','/api/merchant/me'],['qris','/api/merchant/qris'],['devices','/api/merchant/devices'],['webhooks','/api/merchant/webhooks'],['invoices','/api/merchant/invoices']];
+ const results=await Promise.allSettled(sections.map((section)=>api(section[1])));
+ const data={};const errors={};
+ results.forEach((r,i)=>{const name=sections[i][0];if(r.status==='fulfilled')data[name]=r.value;else errors[name]=r.reason&&r.reason.message?r.reason.message:String(r.reason)});
+ if(Object.keys(errors).length)data.gagal_dimuat=errors;
+ show(data);
 }
 $('qrisForm').addEventListener('submit',(event)=>{
  event.preventDefault();
@@ -112,7 +119,7 @@ $('webhookForm').addEventListener('submit',(event)=>{
  busy($('webhookButton'),'Membuat webhook…',async()=>{
   const url=$('webhookUrl').value.trim();
   if(!url)throw new Error('Isi URL webhook dulu.');
-  const d=await api('/api/merchant/webhooks','POST',{url,events:['payment.paid','payment.unmatched']});
+  const d=await api('/api/merchant/webhooks','POST',{url,events:['payment.paid','payment.expired','payment.cancelled','payment.unmatched','device.online','device.offline']});
   show({pesan:'Webhook dibuat. Salin secret ini sekarang ke secret Worker BeresKonten, hanya ditampilkan sekali.',webhook:d.webhook,secret:d.secret});
  });
 });
@@ -126,8 +133,8 @@ async function initDashboard(){
   const d=await api('/api/merchant/session/csrf','POST',{});
   csrf=d.csrf_token;
   await loadAll();
-  setReady(true);
  }catch(e){show(e.message||String(e))}
+ finally{if(csrf)setReady(true)}
 }
 initDashboard();
 </script></body></html>`;
@@ -142,6 +149,7 @@ export const AUTH_HTML = `${HEAD}
 <label for="regName">Nama</label><input id="regName" autocomplete="name" required>
 <label for="regEmail">Email</label><input id="regEmail" type="email" autocomplete="email" required>
 <label for="regPassword">Kata sandi (min. 10)</label><input id="regPassword" type="password" autocomplete="new-password" minlength="10" required>
+<label for="regSetupToken">Kode setup (hanya bila diminta pemilik server)</label><input id="regSetupToken" type="password" autocomplete="off">
 <button id="registerButton" type="submit">Daftar</button>
 </form></section>
 <section><h2>Masuk</h2>

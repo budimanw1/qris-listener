@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { createHmac } from 'node:crypto';
-import worker, { buildStaticSample, extractAmount, handleRequest, makeDynamicQris, runScheduled, verifyQrisCrc } from '../src/index.js';
+import worker, { buildStaticSample, cleanText, extractAmount, handleRequest, makeDynamicQris, rateLimit, runScheduled, validateWebhookUrl, verifyQrisCrc } from '../src/index.js';
 
 function makeEnv() {
   const db = new DatabaseSync(':memory:');
@@ -314,4 +314,322 @@ test('tanpa encryption key pairing gagal jujur dan health tetap terbaca', async 
   assert.equal((await body(pair)).code, 'encryption_not_configured');
   assert.equal(typeof worker.fetch, 'function');
   assert.equal(typeof worker.scheduled, 'function');
+});
+
+// ---------- Regresi audit ----------
+let signCounter = 0;
+async function setupMerchant(env) {
+  const register = await handleRequest(req('/api/merchant/register', {
+    method: 'POST', body: { name: 'BeresKonten', email: 'owner@example.test', password: 'kata-sandi-kuat' },
+  }), env);
+  assert.equal(register.status, 201);
+  const registered = await body(register);
+  const cookie = register.headers.get('set-cookie').split(';')[0];
+  const sessionHeaders = { cookie, 'x-csrf-token': registered.csrf_token };
+  const addQris = await handleRequest(req('/api/merchant/qris', {
+    method: 'POST', headers: sessionHeaders,
+    body: { label: 'Utama', static_payload: buildStaticSample('BERESKONTEN') },
+  }), env);
+  assert.equal(addQris.status, 201);
+  const webhookRes = await handleRequest(req('/api/merchant/webhooks', {
+    method: 'POST', headers: sessionHeaders,
+    body: {
+      url: 'https://bereskonten.pages.dev/webhooks/qris-listener',
+      events: ['payment.paid', 'payment.expired', 'payment.cancelled', 'payment.unmatched', 'device.online', 'device.offline'],
+    },
+  }), env);
+  assert.equal(webhookRes.status, 201);
+  const pairCode = await body(await handleRequest(req('/api/merchant/pair-code', {
+    method: 'POST', headers: sessionHeaders, body: {},
+  }), env));
+  const pairRes = await handleRequest(req('/v1/listener/pair', {
+    method: 'POST', body: { code: pairCode.code, name: 'HP Merchant', appVersion: '1.0' },
+  }), env);
+  assert.equal(pairRes.status, 200);
+  const paired = await body(pairRes);
+  return { registered, cookie, sessionHeaders, paired };
+}
+async function createInvoiceApi(env, apiKey, amount, extra = {}) {
+  const res = await handleRequest(req('/api/v2/invoices', {
+    method: 'POST', headers: { 'x-api-key': apiKey }, body: { amount, ...extra },
+  }), env);
+  assert.equal(res.status, 201);
+  return body(res);
+}
+async function sendEvent(env, paired, ev) {
+  const eventBody = JSON.stringify({ events: [ev] });
+  const ts = String(Math.floor(Date.now() / 1000) + (++signCounter));
+  const secretBytes = Buffer.from(paired.deviceSecret.replace(/-/g, '+').replace(/_/g, '/'), 'base64');
+  const signature = createHmac('sha256', secretBytes)
+    .update(`${ts}\nPOST\n/v1/listener/events\n${eventBody}`).digest('hex');
+  const res = await handleRequest(req('/v1/listener/events', {
+    method: 'POST',
+    headers: { 'x-kq-device': paired.deviceId, 'x-kq-timestamp': ts, 'x-kq-signature': signature },
+    body: eventBody,
+  }), env);
+  assert.equal(res.status, 200);
+  return (await body(res)).results[0];
+}
+const notif = (id, payable, postedAt = Date.now()) => ({
+  id, pkg: 'com.gojek.gopaymerchant', title: 'Pembayaran diterima',
+  text: `Pembayaran diterima Rp${payable.toLocaleString('id-ID')}`, postedAt,
+});
+const count = (env, sql, ...args) => env._db.prepare(sql).get(...args).n;
+
+test('regresi: payable paid/cancelled dikarantina 24 jam, postedAt wajib >= created_at', async () => {
+  const env = makeEnv();
+  const { registered, paired } = await setupMerchant(env);
+  const inv1 = await createInvoiceApi(env, registered.api_key, 9900);
+  assert.equal((await sendEvent(env, paired, notif('karantina-1', inv1.payable))).outcome, 'paid');
+  const inv2 = await createInvoiceApi(env, registered.api_key, 9900);
+  assert.notEqual(inv2.payable, inv1.payable, 'payable paid tidak langsung dipakai ulang');
+  const cancel = await handleRequest(req(`/api/v2/invoices/${inv2.id}/cancel`, {
+    method: 'POST', headers: { 'x-api-key': registered.api_key }, body: {},
+  }), env);
+  assert.equal(cancel.status, 200);
+  const inv3 = await createInvoiceApi(env, registered.api_key, 9900);
+  assert.notEqual(inv3.payable, inv1.payable);
+  assert.notEqual(inv3.payable, inv2.payable, 'payable cancelled tidak langsung dipakai ulang');
+  // Setelah karantina lewat, kode terkecil boleh dipakai lagi.
+  const old = Date.now() - 25 * 3600 * 1000;
+  env._db.prepare('UPDATE invoices SET paid_at=?,status_changed_at=? WHERE id=?').run(old, old, inv1.id);
+  env._db.prepare('UPDATE invoices SET status_changed_at=? WHERE id=?').run(old, inv2.id);
+  const inv4 = await createInvoiceApi(env, registered.api_key, 9900);
+  assert.equal(inv4.payable, inv1.payable);
+
+  // Notifikasi yang muncul sebelum invoice dibuat tidak boleh membayarnya.
+  const inv5 = await createInvoiceApi(env, registered.api_key, 20000);
+  const early = await sendEvent(env, paired, notif('posted-awal', inv5.payable, Date.now() - 3600 * 1000));
+  assert.equal(early.outcome, 'unmatched');
+  const noPosted = notif('posted-hilang', inv5.payable);
+  delete noPosted.postedAt;
+  assert.equal((await sendEvent(env, paired, noPosted)).outcome, 'unmatched');
+  assert.equal(env._db.prepare('SELECT status FROM invoices WHERE id=?').get(inv5.id).status, 'pending');
+  assert.equal((await sendEvent(env, paired, notif('posted-benar', inv5.payable))).outcome, 'paid');
+});
+
+test('regresi: retry event memastikan webhook paid ada, race duplikat tanpa unmatched', async () => {
+  const env = makeEnv();
+  const { registered, paired } = await setupMerchant(env);
+  const inv1 = await createInvoiceApi(env, registered.api_key, 9900);
+  assert.equal((await sendEvent(env, paired, notif('retry-1', inv1.payable))).outcome, 'paid');
+  assert.equal(count(env, "SELECT COUNT(*) AS n FROM webhook_deliveries WHERE invoice_id=? AND event_type='payment.paid'", inv1.id), 1);
+  // Simulasi crash setelah paid sebelum delivery/api_event tercatat.
+  env._db.prepare("DELETE FROM webhook_deliveries WHERE invoice_id=? AND event_type='payment.paid'").run(inv1.id);
+  env._db.prepare("DELETE FROM api_events WHERE type='payment.paid'").run();
+  assert.equal((await sendEvent(env, paired, notif('retry-1', inv1.payable))).outcome, 'paid');
+  assert.equal(count(env, "SELECT COUNT(*) AS n FROM webhook_deliveries WHERE invoice_id=? AND event_type='payment.paid'", inv1.id), 1);
+  assert.equal(count(env, "SELECT COUNT(*) AS n FROM api_events WHERE type='payment.paid'"), 1);
+  // Retry berikutnya tidak menggandakan.
+  assert.equal((await sendEvent(env, paired, notif('retry-1', inv1.payable))).outcome, 'paid');
+  assert.equal(count(env, "SELECT COUNT(*) AS n FROM webhook_deliveries WHERE invoice_id=? AND event_type='payment.paid'", inv1.id), 1);
+
+  // Simulasi baris event pihak kalah race: unmatched, padahal invoice
+  // paid oleh event yang sama. Retry harus mengoreksi, bukan unmatched.
+  const inv2 = await createInvoiceApi(env, registered.api_key, 15000);
+  assert.equal((await sendEvent(env, paired, notif('race-1', inv2.payable))).outcome, 'paid');
+  env._db.prepare("UPDATE events SET outcome='unmatched',invoice_id=NULL WHERE id LIKE '%:race-1'").run();
+  env._db.prepare('DELETE FROM webhook_deliveries WHERE invoice_id=?').run(inv2.id);
+  env._db.prepare("DELETE FROM api_events WHERE type='payment.paid' AND data LIKE ?").run(`%${inv2.id}%`);
+  const unmatchedBefore = count(env, "SELECT COUNT(*) AS n FROM api_events WHERE type='payment.unmatched'");
+  assert.equal((await sendEvent(env, paired, notif('race-1', inv2.payable))).outcome, 'paid');
+  const row = env._db.prepare("SELECT outcome,invoice_id FROM events WHERE id LIKE '%:race-1'").get();
+  assert.equal(row.outcome, 'paid');
+  assert.equal(row.invoice_id, inv2.id);
+  assert.equal(count(env, "SELECT COUNT(*) AS n FROM webhook_deliveries WHERE invoice_id=? AND event_type='payment.paid'", inv2.id), 1);
+  assert.equal(count(env, "SELECT COUNT(*) AS n FROM api_events WHERE type='payment.unmatched'"), unmatchedBefore);
+
+  // Duplikat bersamaan: keduanya paid, tepat satu delivery paid.
+  const inv3 = await createInvoiceApi(env, registered.api_key, 17000);
+  const results = await Promise.all([
+    sendEvent(env, paired, notif('race-2', inv3.payable)),
+    sendEvent(env, paired, notif('race-2', inv3.payable)),
+  ]);
+  assert.deepEqual(results.map((r) => r.outcome).sort(), ['paid', 'paid']);
+  assert.equal(count(env, "SELECT COUNT(*) AS n FROM webhook_deliveries WHERE invoice_id=? AND event_type='payment.paid'", inv3.id), 1);
+  assert.equal(count(env, "SELECT COUNT(*) AS n FROM api_events WHERE type='payment.unmatched'"), unmatchedBefore);
+});
+
+test('regresi: rate limit atomik, register terbatas, SETUP_TOKEN bootstrap', async () => {
+  const env = makeEnv();
+  await handleRequest(req('/healthz'), env);
+  const settled = await Promise.allSettled(
+    Array.from({ length: 20 }, () => rateLimit(env, 'test:atomic', 5, 60 * 1000)),
+  );
+  assert.equal(settled.filter((r) => r.status === 'fulfilled').length, 5);
+  const rejected = settled.filter((r) => r.status === 'rejected');
+  assert.equal(rejected.length, 15);
+  assert.ok(rejected.every((r) => r.reason.status === 429));
+
+  const setupEnv = makeEnv();
+  setupEnv.SETUP_TOKEN = 'kode-setup-tes';
+  const authHtml = await (await handleRequest(req('/'), setupEnv)).text();
+  assert.match(authHtml, /id="regSetupToken"/);
+  const noToken = await handleRequest(req('/api/merchant/register', {
+    method: 'POST', body: { name: 'BeresKonten', email: 'owner@example.test', password: 'kata-sandi-kuat' },
+  }), setupEnv);
+  assert.equal(noToken.status, 403);
+  assert.equal((await body(noToken)).code, 'setup_token_invalid');
+  const wrongToken = await handleRequest(req('/api/merchant/register', {
+    method: 'POST', body: { name: 'BeresKonten', email: 'owner@example.test', password: 'kata-sandi-kuat', setup_token: 'salah' },
+  }), setupEnv);
+  assert.equal(wrongToken.status, 403);
+  const withToken = await handleRequest(req('/api/merchant/register', {
+    method: 'POST', body: { name: 'BeresKonten', email: 'owner@example.test', password: 'kata-sandi-kuat', setup_token: 'kode-setup-tes' },
+  }), setupEnv);
+  assert.equal(withToken.status, 201);
+  const second = await handleRequest(req('/api/merchant/register', {
+    method: 'POST', body: { name: 'Lain', email: 'lain@example.test', password: 'kata-sandi-kuat', setup_token: 'kode-setup-tes' },
+  }), setupEnv);
+  assert.equal(second.status, 403);
+  assert.equal((await body(second)).code, 'registration_closed');
+
+  // Login: 5 percobaan salah, berikutnya 429.
+  for (let i = 0; i < 5; i++) {
+    const res = await handleRequest(req('/api/merchant/login', {
+      method: 'POST', body: { email: 'owner@example.test', password: 'salah-total-123' },
+    }), setupEnv);
+    assert.equal(res.status, 401);
+  }
+  const limited = await handleRequest(req('/api/merchant/login', {
+    method: 'POST', body: { email: 'owner@example.test', password: 'salah-total-123' },
+  }), setupEnv);
+  assert.equal(limited.status, 429);
+  assert.equal((await body(limited)).code, 'rate_limited');
+
+  // Register selalu rate-limited walau pendaftaran dibuka.
+  const openEnv = makeEnv();
+  openEnv.ALLOW_REGISTRATION = '1';
+  for (let i = 0; i < 5; i++) {
+    const res = await handleRequest(req('/api/merchant/register', {
+      method: 'POST', body: { name: `Merchant ${i}`, email: `m${i}@example.test`, password: 'kata-sandi-kuat' },
+    }), openEnv);
+    assert.equal(res.status, 201);
+  }
+  const sixth = await handleRequest(req('/api/merchant/register', {
+    method: 'POST', body: { name: 'Merchant 6', email: 'm6@example.test', password: 'kata-sandi-kuat' },
+  }), openEnv);
+  assert.equal(sixth.status, 429);
+  assert.equal((await body(sixth)).code, 'rate_limited');
+
+  // Pairing memakai rate limit yang sama: jendela penuh -> 429.
+  const pairEnv = makeEnv();
+  await setupMerchant(pairEnv);
+  const windowStart = Math.floor(Date.now() / (5 * 60 * 1000)) * (5 * 60 * 1000);
+  pairEnv._db.prepare(`INSERT INTO rate_limits(key,window_start,count) VALUES('pair:unknown',?,20)
+    ON CONFLICT(key) DO UPDATE SET window_start=excluded.window_start,count=20`).run(windowStart);
+  const pairLimited = await handleRequest(req('/v1/listener/pair', {
+    method: 'POST', body: { code: 'ABCDEFGH' },
+  }), pairEnv);
+  assert.equal(pairLimited.status, 429);
+});
+
+test('regresi: scheduled tidak terblokir delivery rusak dan fetch webhook timeout', async () => {
+  const env = makeEnv();
+  const { registered, paired } = await setupMerchant(env);
+  const inv = await createInvoiceApi(env, registered.api_key, 9900);
+  assert.equal((await sendEvent(env, paired, notif('sched-1', inv.payable))).outcome, 'paid');
+  env._db.prepare("DELETE FROM webhook_deliveries WHERE event_type!='payment.paid'").run();
+  const merchantId = env._db.prepare('SELECT id FROM merchants').get().id;
+  const endpointId = env._db.prepare('SELECT id FROM webhook_endpoints').get().id;
+  const url = 'https://bereskonten.pages.dev/webhooks/qris-listener';
+  env._db.prepare(`INSERT INTO webhook_endpoints(id,merchant_id,url,secret_ciphertext,events,created_at)
+    VALUES('badendpoint',?,?,'enc:v1:AA:AA','*',1)`).run(merchantId, url);
+  env._db.prepare(`INSERT INTO webhook_deliveries(id,merchant_id,endpoint_id,invoice_id,event_type,url,payload,status,next_retry_at,created_at)
+    VALUES('badpayload',?,?,NULL,'payment.paid',?,'bukan-json','pending',1,1)`).run(merchantId, endpointId, url);
+  env._db.prepare(`INSERT INTO webhook_deliveries(id,merchant_id,endpoint_id,invoice_id,event_type,url,payload,status,next_retry_at,created_at)
+    VALUES('baddecrypt',?,?,'badendpoint' IS NULL,'payment.paid',?,'{"id":"evt_bad"}','pending',2,2)`).run(merchantId, 'badendpoint', url);
+  env._db.prepare('UPDATE webhook_deliveries SET next_retry_at=3 WHERE invoice_id=?').run(inv.id);
+  let calls = 0;
+  await runScheduled(env, async () => { calls++; return new Response('ok', { status: 200 }); });
+  assert.equal(calls, 1, 'hanya delivery sehat yang di-fetch');
+  assert.equal(env._db.prepare('SELECT status FROM webhook_deliveries WHERE invoice_id=?').get(inv.id).status, 'delivered');
+  const badPayload = env._db.prepare("SELECT status,attempts,error FROM webhook_deliveries WHERE id='badpayload'").get();
+  assert.deepEqual({ ...badPayload }, { status: 'pending', attempts: 1, error: 'payload_invalid' });
+  const badDecrypt = env._db.prepare("SELECT status,attempts,error FROM webhook_deliveries WHERE id='baddecrypt'").get();
+  assert.equal(badDecrypt.status, 'pending');
+  assert.equal(badDecrypt.attempts, 1);
+  assert.equal(badDecrypt.error, 'secret_decrypt_failed');
+
+  const timeoutEnv = makeEnv();
+  timeoutEnv.WEBHOOK_TIMEOUT_MS = 50;
+  const setup = await setupMerchant(timeoutEnv);
+  const inv2 = await createInvoiceApi(timeoutEnv, setup.registered.api_key, 9900);
+  assert.equal((await sendEvent(timeoutEnv, setup.paired, notif('sched-2', inv2.payable))).outcome, 'paid');
+  timeoutEnv._db.prepare("DELETE FROM webhook_deliveries WHERE event_type!='payment.paid'").run();
+  await runScheduled(timeoutEnv, (u, init) => new Promise((_, reject) => {
+    init.signal.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })));
+  }));
+  let row = timeoutEnv._db.prepare('SELECT status,attempts,error FROM webhook_deliveries WHERE invoice_id=?').get(inv2.id);
+  assert.deepEqual({ ...row }, { status: 'pending', attempts: 1, error: 'webhook_timeout' });
+  // Fetch yang mengabaikan signal pun tidak menggantung scheduled.
+  timeoutEnv._db.prepare('UPDATE webhook_deliveries SET next_retry_at=1 WHERE invoice_id=?').run(inv2.id);
+  await runScheduled(timeoutEnv, () => new Promise(() => {}));
+  row = timeoutEnv._db.prepare('SELECT status,attempts,error FROM webhook_deliveries WHERE invoice_id=?').get(inv2.id);
+  assert.deepEqual({ ...row }, { status: 'pending', attempts: 2, error: 'webhook_timeout' });
+});
+
+test('regresi: URL webhook IPv6 literal benar, fda.gov diterima', async () => {
+  for (const bad of [
+    'https://[::1]/hook', 'https://[fd00::1]/hook', 'https://[fc00::1]/hook',
+    'https://[fe80::1]/hook', 'https://[fe90::1]/hook', 'https://[::]/hook',
+    'https://[::ffff:127.0.0.1]/hook', 'https://[::ffff:10.0.0.1]/hook',
+    'https://[::ffff:192.168.1.1]/hook', 'https://127.0.0.1/hook',
+    'https://192.168.1.1/hook', 'https://localhost/hook', 'https://localhost./hook',
+    'http://example.com/hook',
+  ]) {
+    assert.throws(() => validateWebhookUrl(bad), (e) => e.code === 'webhook_url_invalid', bad);
+  }
+  for (const good of [
+    'https://fda.gov/hook', 'https://fc.example.com/hook',
+    'https://[2001:4860:4860::8888]/hook', 'https://[::ffff:8.8.8.8]/hook',
+    'https://bereskonten.pages.dev/webhooks/qris-listener',
+  ]) {
+    assert.equal(validateWebhookUrl(good), new URL(good).toString(), good);
+  }
+  const env = makeEnv();
+  const { sessionHeaders } = await setupMerchant(env);
+  const badRes = await handleRequest(req('/api/merchant/webhooks', {
+    method: 'POST', headers: sessionHeaders, body: { url: 'https://[::1]/hook' },
+  }), env);
+  assert.equal(badRes.status, 400);
+  const goodRes = await handleRequest(req('/api/merchant/webhooks', {
+    method: 'POST', headers: sessionHeaders, body: { url: 'https://fda.gov/hook' },
+  }), env);
+  assert.equal(goodRes.status, 201);
+});
+
+test('regresi: invoice tanpa QRIS ditolak, emoji utuh, dashboard pulih dan semua event', async () => {
+  const env = makeEnv();
+  const register = await handleRequest(req('/api/merchant/register', {
+    method: 'POST', body: { name: 'BeresKonten', email: 'owner@example.test', password: 'kata-sandi-kuat' },
+  }), env);
+  assert.equal(register.status, 201);
+  const registered = await body(register);
+  const cookie = register.headers.get('set-cookie').split(';')[0];
+  const noQris = await handleRequest(req('/api/v2/invoices', {
+    method: 'POST', headers: { 'x-api-key': registered.api_key }, body: { amount: 9900 },
+  }), env);
+  assert.equal(noQris.status, 409);
+  assert.equal((await body(noQris)).code, 'qris_not_configured');
+  assert.equal(count(env, 'SELECT COUNT(*) AS n FROM invoices'), 0);
+
+  assert.equal(cleanText('Halo 😀🇮🇩', 100), 'Halo 😀🇮🇩');
+  assert.equal(cleanText('a\uD800b\uDC00c', 100), 'a\uFFFDb\uFFFDc');
+  assert.equal(cleanText('a😀b', 2), 'a😀');
+
+  const sessionHeaders = { cookie, 'x-csrf-token': registered.csrf_token };
+  await handleRequest(req('/api/merchant/qris', {
+    method: 'POST', headers: sessionHeaders,
+    body: { label: 'Utama', static_payload: buildStaticSample('BERESKONTEN') },
+  }), env);
+  const inv = await createInvoiceApi(env, registered.api_key, 9900, { description: 'Kopi 😀🇮🇩' });
+  assert.equal(inv.description, 'Kopi 😀🇮🇩');
+  assert.ok(inv.qr_string);
+
+  const dashHtml = await (await handleRequest(req('/', { headers: { cookie } }), env)).text();
+  assert.match(dashHtml, /events:\['payment\.paid','payment\.expired','payment\.cancelled','payment\.unmatched','device\.online','device\.offline'\]/);
+  assert.match(dashHtml, /Promise\.allSettled/);
+  assert.match(dashHtml, /gagal_dimuat/);
+  assert.match(dashHtml, /finally\{if\(csrf\)setReady\(true\)\}/);
 });
