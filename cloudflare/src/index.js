@@ -168,9 +168,25 @@ function problem(status, code, message) {
   });
 }
 async function readRaw(request, maxBytes = 65536) {
-  const raw = await request.text();
-  if (enc.encode(raw).length > maxBytes) throw new ApiError(413, 'body_too_large');
-  return raw;
+  // Streaming bercap: body raksasa ditolak saat dibaca, bukan setelah
+  // seluruhnya ditampung di memori. content-length palsu tidak lolos.
+  const declared = Number(request.headers.get('content-length'));
+  if (Number.isFinite(declared) && declared > maxBytes) throw new ApiError(413, 'body_too_large');
+  if (!request.body) return '';
+  const reader = request.body.getReader();
+  const chunks = [];
+  let seen = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    seen += value.byteLength;
+    if (seen > maxBytes) { await reader.cancel().catch(() => {}); throw new ApiError(413, 'body_too_large'); }
+    chunks.push(value);
+  }
+  const bytes = new Uint8Array(seen);
+  let offset = 0;
+  for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.byteLength; }
+  return dec.decode(bytes);
 }
 function parseJson(raw) {
   if (!raw) return {};
@@ -789,16 +805,19 @@ async function deliverWebhook(env, row, fetchImpl = fetch) {
   }
 }
 async function finishDelivery(env, row, result) {
+  // Hanya pemegang klaim saat ini yang boleh menyelesaikan delivery;
+  // worker basi yang klaimnya sudah dipulihkan tidak menimpa status baru.
   const attempts = row.attempts + 1;
+  const guard = `WHERE id=? AND status='sending' AND claimed_at=?`;
   if (result.status >= 200 && result.status < 300) {
-    await env.DB.prepare(`UPDATE webhook_deliveries SET status='delivered',status_code=?,attempts=?,error='',delivered_at=?,claimed_at=NULL WHERE id=?`)
-      .bind(result.status, attempts, nowMs(), row.id).run();
+    await env.DB.prepare(`UPDATE webhook_deliveries SET status='delivered',status_code=?,attempts=?,error='',delivered_at=?,claimed_at=NULL ${guard}`)
+      .bind(result.status, attempts, nowMs(), row.id, row.claimed_at).run();
   } else if (attempts > RETRY_DELAYS_MS.length) {
-    await env.DB.prepare(`UPDATE webhook_deliveries SET status='failed',status_code=?,attempts=?,error=?,claimed_at=NULL WHERE id=?`)
-      .bind(result.status, attempts, result.error, row.id).run();
+    await env.DB.prepare(`UPDATE webhook_deliveries SET status='failed',status_code=?,attempts=?,error=?,claimed_at=NULL ${guard}`)
+      .bind(result.status, attempts, result.error, row.id, row.claimed_at).run();
   } else {
-    await env.DB.prepare(`UPDATE webhook_deliveries SET status='pending',status_code=?,attempts=?,error=?,next_retry_at=?,claimed_at=NULL WHERE id=?`)
-      .bind(result.status, attempts, result.error, nowMs() + RETRY_DELAYS_MS[attempts - 1], row.id).run();
+    await env.DB.prepare(`UPDATE webhook_deliveries SET status='pending',status_code=?,attempts=?,error=?,next_retry_at=?,claimed_at=NULL ${guard}`)
+      .bind(result.status, attempts, result.error, nowMs() + RETRY_DELAYS_MS[attempts - 1], row.id, row.claimed_at).run();
   }
 }
 export async function runScheduled(env, fetchImpl = fetch) {
@@ -817,9 +836,11 @@ export async function runScheduled(env, fetchImpl = fetch) {
     // Catch per delivery: kegagalan satu baris (parse/decrypt/DB)
     // dicatat sebagai retry baris itu saja, antrean lain jalan terus.
     try {
+      const claimedAt = nowMs();
       const claim = await env.DB.prepare(`UPDATE webhook_deliveries SET status='sending',claimed_at=?
-        WHERE id=? AND status='pending'`).bind(nowMs(), row.id).run();
+        WHERE id=? AND status='pending'`).bind(claimedAt, row.id).run();
       if (!claim.meta?.changes) continue;
+      row.claimed_at = claimedAt;
       const result = await deliverWebhook(env, row, fetchImpl);
       await finishDelivery(env, row, result);
     } catch (e) {
@@ -933,15 +954,17 @@ async function merchantRoutes(env, request, path, raw) {
   }
   if (path === '/api/merchant/webhooks' && method === 'POST') {
     const data = parseJson(raw);
-    const count = await env.DB.prepare('SELECT COUNT(*) AS n FROM webhook_endpoints WHERE merchant_id=?').bind(merchantId).first();
-    if (count.n >= 5) throw new ApiError(409, 'webhook_limit');
     const url = validateWebhookUrl(data.url);
     const events = Array.isArray(data.events) && data.events.length ? data.events : ['*'];
     if (events.some((e) => e !== '*' && !KNOWN_EVENTS.includes(e))) throw new ApiError(400, 'webhook_event_invalid');
     const secret = `whsec_${bytesToB64(randomBytes(32))}`;
     const id = uuid();
-    await env.DB.prepare('INSERT INTO webhook_endpoints(id,merchant_id,url,secret_ciphertext,events,created_at) VALUES(?,?,?,?,?,?)')
-      .bind(id, merchantId, url, await encryptSecret(env, enc.encode(secret)), events.join(','), nowMs()).run();
+    // Insert bersyarat batas 5: pembuatan bersamaan tidak melewati cap.
+    const inserted = await env.DB.prepare(
+      `INSERT INTO webhook_endpoints(id,merchant_id,url,secret_ciphertext,events,created_at)
+       SELECT ?,?,?,?,?,? WHERE (SELECT COUNT(*) FROM webhook_endpoints WHERE merchant_id=?) < 5`
+    ).bind(id, merchantId, url, await encryptSecret(env, enc.encode(secret)), events.join(','), nowMs(), merchantId).run();
+    if (!inserted.meta?.changes) throw new ApiError(409, 'webhook_limit');
     return json({ webhook: { id, url, events }, secret }, 201);
   }
   const webhookRotate = path.match(/^\/api\/merchant\/webhooks\/([^/]+)\/rotate-secret$/);
@@ -1078,17 +1101,33 @@ async function merchantApiRoutes(env, request, path, raw, url) {
     const idem = request.headers.get('idempotency-key') || '';
     if (idem) {
       const requestHash = await sha256Hex(raw);
-      const existing = await env.DB.prepare('SELECT * FROM idempotency_keys WHERE merchant_id=? AND key=?').bind(merchant.id, idem).first();
-      if (existing) {
-        if (existing.request_hash !== requestHash) throw new ApiError(409, 'idempotency_conflict');
+      // Klaim kunci dulu (placeholder status 0) sebelum membuat invoice:
+      // request identik bersamaan hanya satu yang membuat invoice.
+      const claim = await env.DB.prepare(
+        'INSERT OR IGNORE INTO idempotency_keys(merchant_id,key,request_hash,response_status,response_body,created_at) VALUES(?,?,?,0,?,?)'
+      ).bind(merchant.id, idem, requestHash, '', nowMs()).run();
+      if (!claim.meta?.changes) {
+        let existing = await env.DB.prepare('SELECT * FROM idempotency_keys WHERE merchant_id=? AND key=?').bind(merchant.id, idem).first();
+        if (existing && existing.request_hash !== requestHash) throw new ApiError(409, 'idempotency_conflict');
+        for (let i = 0; existing && existing.response_status === 0 && i < 50; i++) {
+          await new Promise((r) => setTimeout(r, 40));
+          existing = await env.DB.prepare('SELECT * FROM idempotency_keys WHERE merchant_id=? AND key=?').bind(merchant.id, idem).first();
+        }
+        if (!existing || existing.response_status === 0) throw new ApiError(409, 'idempotency_in_progress');
         return new Response(existing.response_body, { status: existing.response_status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store' } });
       }
-      const row = await createInvoice(env, merchant.id, data);
-      const resource = await invoiceResource(env, row);
-      const body = JSON.stringify(resource);
-      await env.DB.prepare('INSERT INTO idempotency_keys(merchant_id,key,request_hash,response_status,response_body,created_at) VALUES(?,?,?,?,?,?)')
-        .bind(merchant.id, idem, requestHash, 201, body, nowMs()).run();
-      return new Response(body, { status: 201, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', location: `/api/v2/invoices/${row.id}` } });
+      try {
+        const row = await createInvoice(env, merchant.id, data);
+        const resource = await invoiceResource(env, row);
+        const body = JSON.stringify(resource);
+        await env.DB.prepare('UPDATE idempotency_keys SET response_status=201,response_body=? WHERE merchant_id=? AND key=? AND response_status=0')
+          .bind(body, merchant.id, idem).run();
+        return new Response(body, { status: 201, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', location: `/api/v2/invoices/${row.id}` } });
+      } catch (e) {
+        await env.DB.prepare('DELETE FROM idempotency_keys WHERE merchant_id=? AND key=? AND response_status=0')
+          .bind(merchant.id, idem).run().catch(() => {});
+        throw e;
+      }
     }
     const row = await createInvoice(env, merchant.id, data);
     return json(await invoiceResource(env, row), 201, { location: `/api/v2/invoices/${row.id}` });

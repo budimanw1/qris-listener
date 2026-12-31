@@ -633,3 +633,40 @@ test('regresi: invoice tanpa QRIS ditolak, emoji utuh, dashboard pulih dan semua
   assert.match(dashHtml, /gagal_dimuat/);
   assert.match(dashHtml, /finally\{if\(csrf\)setReady\(true\)\}/);
 });
+
+test('regresi audit: body cap streaming, cap webhook atomik, idempotency bersamaan', async () => {
+  const env = makeEnv();
+  const register = await handleRequest(req('/api/merchant/register', {
+    method: 'POST', body: { name: 'Audit', email: 'audit@example.test', password: 'kata-sandi-kuat' },
+  }), env);
+  const registered = await body(register);
+  const cookie = register.headers.get('set-cookie').split(';')[0];
+  const sessionHeaders = { cookie, 'x-csrf-token': registered.csrf_token };
+
+  const tooBig = await handleRequest(req('/api/merchant/login', {
+    method: 'POST', body: JSON.stringify({ email: 'a@b.test', password: 'x'.repeat(70000) }),
+  }), env);
+  assert.equal(tooBig.status, 413);
+
+  const hooks = await Promise.all(Array.from({ length: 8 }, (_, i) =>
+    handleRequest(req('/api/merchant/webhooks', {
+      method: 'POST', headers: sessionHeaders,
+      body: { url: `https://example.com/hook-${i}`, events: ['payment.paid'] },
+    }), env)));
+  assert.equal(hooks.filter((r) => r.status === 201).length, 5);
+  assert.equal(env._db.prepare('SELECT COUNT(*) n FROM webhook_endpoints').get().n, 5);
+
+  await handleRequest(req('/api/merchant/qris', {
+    method: 'POST', headers: sessionHeaders,
+    body: { label: 'Utama', static_payload: buildStaticSample('AUDIT') },
+  }), env);
+  const invoices = await Promise.all([1, 2, 3].map(() =>
+    handleRequest(req('/api/v2/invoices', {
+      method: 'POST', headers: { 'x-api-key': registered.api_key, 'idempotency-key': 'order-race' },
+      body: { amount: 9900, description: 'Starter' },
+    }), env)));
+  const ids = new Set();
+  for (const res of invoices) { assert.equal(res.status, 201); ids.add((await body(res)).id); }
+  assert.equal(ids.size, 1);
+  assert.equal(env._db.prepare('SELECT COUNT(*) n FROM invoices').get().n, 1);
+});
