@@ -1,0 +1,26 @@
+name = "qris-listener"
+main = "src/index.js"
+compatibility_date = "2026-12-31"
+workers_dev = true
+
+# Webhook retry, expiry invoice, status perangkat, dan retensi.
+[triggers]
+crons = ["* * * * *"]
+
+# Buat database sekali:
+#   npx wrangler d1 create qris-listener-db
+# lalu ganti database_id di bawah dengan ID hasil perintah tersebut.
+[[d1_databases]]
+binding = "DB"
+database_name = "qris-listener-db"
+database_id = "REPLACE_WITH_D1_DATABASE_ID"
+
+[vars]
+# Pendaftaran merchant tertutup setelah akun pertama. Ubah hanya bila sadar
+# ingin membuka pendaftaran publik.
+ALLOW_REGISTRATION = "0"
+
+# Secret wajib, jangan tulis nilainya di repo:
+#   openssl rand -base64 32 | npx wrangler secret put QRIS_SECRET_ENCRYPTION_KEY
+# Secret ini mengenkripsi secret perangkat HP dan secret webhook di D1.
+# Kehilangan secret ini membuat perangkat/webhook lama tidak bisa dipakai.
