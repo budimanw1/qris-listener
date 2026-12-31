@@ -3,7 +3,7 @@
 // unik, dan webhook Standard Webhooks dipertahankan. Dashboard Python yang
 // besar tidak diporting; pengelolaan merchant tersedia lewat API sesi di
 // /api/merchant/* dan halaman ringkas di /.
-import { DASHBOARD_HTML } from './dashboard.js';
+import { AUTH_HTML, DASHBOARD_HTML } from './dashboard.js';
 
 const PAIR_CODE_TTL_MS = 15 * 60 * 1000;
 const INVOICE_TTL_MS = 15 * 60 * 1000;
@@ -633,6 +633,20 @@ async function merchantRoutes(env, request, path, raw) {
   const method = request.method;
   if (path === '/api/merchant/register' && method === 'POST') return registerMerchant(env, request, parseJson(raw));
   if (path === '/api/merchant/login' && method === 'POST') return loginMerchant(env, request, parseJson(raw));
+  if (path === '/api/merchant/session/csrf' && method === 'POST') {
+    // Token CSRF hanya tersimpan sebagai hash, jadi setelah reload halaman
+    // dashboard perlu token baru. Wajib sesi valid + same-origin.
+    const session = await authSession(env, request);
+    const origin = request.headers.get('origin') || '';
+    const fetchSite = request.headers.get('sec-fetch-site') || '';
+    if (origin !== new URL(request.url).origin && fetchSite !== 'same-origin') {
+      throw new ApiError(403, 'csrf_invalid');
+    }
+    const csrf = randomToken(24);
+    await env.DB.prepare('UPDATE sessions SET csrf_hash=? WHERE token_hash=?')
+      .bind(await sha256Hex(csrf), session.token_hash).run();
+    return json({ csrf_token: csrf });
+  }
   const session = await authSession(env, request, { csrf: method !== 'GET' });
   const merchantId = session.merchant_id;
   if (path === '/api/merchant/me' && method === 'GET') {
@@ -917,7 +931,15 @@ export async function handleRequest(request, env, ctx) {
       return json({ ok: true, service: 'qris-listener', runtime: 'cloudflare-workers', database: true, encryption_configured: encryption });
     }
     if (path === '/' && request.method === 'GET') {
-      return new Response(DASHBOARD_HTML, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer', 'content-security-policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'" } });
+      // Tanpa sesi valid hanya halaman daftar/masuk yang dikirim; panel
+      // QRIS, pairing, dan webhook tidak ada di HTML sama sekali.
+      let html = AUTH_HTML;
+      try {
+        await ensureSchema(env);
+        await authSession(env, request);
+        html = DASHBOARD_HTML;
+      } catch { /* belum login: tetap halaman daftar/masuk */ }
+      return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'x-frame-options': 'DENY', 'referrer-policy': 'no-referrer', 'content-security-policy': "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'" } });
     }
     await ensureSchema(env);
     const raw = request.method === 'GET' || request.method === 'HEAD' ? '' : await readRaw(request, path === '/v1/listener/events' ? 49152 : 65536);

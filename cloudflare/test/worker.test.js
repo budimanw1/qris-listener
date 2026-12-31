@@ -162,6 +162,147 @@ test('merchant, pairing HP, invoice unik, event, webhook Standard Webhooks', asy
   assert.equal(env._db.prepare('SELECT status FROM webhook_deliveries').get().status, 'delivered');
 });
 
+test('tanpa login hanya daftar masuk, panel merchant tidak dikirim, backend 401', async () => {
+  const env = makeEnv();
+  const home = await handleRequest(req('/'), env);
+  assert.equal(home.status, 200);
+  const html = await home.text();
+  assert.match(html, /Daftar merchant pertama/);
+  assert.match(html, /<h2>Masuk<\/h2>/);
+  assert.doesNotMatch(html, /QRIS merchant|Pairing HP|<h2>Webhook<\/h2>|Payload QRIS|qrisPayload|pairCode\(\)|addWebhook\(\)/);
+
+  for (const [path, payload] of [
+    ['/api/merchant/qris', { label: 'X', static_payload: buildStaticSample() }],
+    ['/api/merchant/pair-code', {}],
+    ['/api/merchant/webhooks', { url: 'https://bereskonten.pages.dev/webhooks/qris-listener' }],
+    ['/api/merchant/session/csrf', {}],
+  ]) {
+    const res = await handleRequest(req(path, { method: 'POST', body: payload }), env);
+    assert.equal(res.status, 401, path);
+    assert.equal((await body(res)).code, 'login_required', path);
+  }
+  const me = await handleRequest(req('/api/merchant/me'), env);
+  assert.equal(me.status, 401);
+  assert.equal((await body(me)).code, 'login_required');
+
+  const register = await handleRequest(req('/api/merchant/register', {
+    method: 'POST', body: { name: 'BeresKonten', email: 'owner@example.test', password: 'kata-sandi-kuat' },
+  }), env);
+  assert.equal(register.status, 201);
+  const cookie = register.headers.get('set-cookie').split(';')[0];
+
+  const dash = await handleRequest(req('/', { headers: { cookie } }), env);
+  const dashHtml = await dash.text();
+  assert.match(dashHtml, /QRIS merchant/);
+  assert.match(dashHtml, /Pairing HP/);
+  assert.match(dashHtml, /<h2>Webhook<\/h2>/);
+  assert.doesNotMatch(dashHtml, /Daftar merchant pertama/);
+
+  // Refresh CSRF setelah reload: wajib same-origin, token baru bisa dipakai.
+  const cross = await handleRequest(req('/api/merchant/session/csrf', {
+    method: 'POST', headers: { cookie, origin: 'https://jahat.example.test' }, body: {},
+  }), env);
+  assert.equal(cross.status, 403);
+  const refresh = await handleRequest(req('/api/merchant/session/csrf', {
+    method: 'POST', headers: { cookie, origin: 'https://qris.example.test' }, body: {},
+  }), env);
+  assert.equal(refresh.status, 200);
+  const { csrf_token } = await body(refresh);
+  assert.ok(csrf_token);
+  const pair = await handleRequest(req('/api/merchant/pair-code', {
+    method: 'POST', headers: { cookie, 'x-csrf-token': csrf_token }, body: {},
+  }), env);
+  assert.equal(pair.status, 201);
+});
+
+test('semua tombol terpasang ke aksi backend yang benar', async () => {
+  const env = makeEnv();
+  const authHtml = await (await handleRequest(req('/'), env)).text();
+  // Daftar + Masuk: form submit (Enter ikut jalan), bukan onclick global.
+  assert.match(authHtml, /id="registerForm"/);
+  assert.match(authHtml, /id="registerButton" type="submit">Daftar</);
+  assert.match(authHtml, /id="loginForm"/);
+  assert.match(authHtml, /id="loginButton" type="submit">Masuk</);
+  assert.match(authHtml, /\$\('registerForm'\)\.addEventListener\('submit'/);
+  assert.match(authHtml, /\$\('loginForm'\)\.addEventListener\('submit'/);
+  assert.match(authHtml, /\/api\/merchant\/register/);
+  assert.match(authHtml, /\/api\/merchant\/login/);
+  assert.doesNotMatch(authHtml, /onclick=/);
+
+  // Aksi Daftar.
+  const register = await handleRequest(req('/api/merchant/register', {
+    method: 'POST', body: { name: 'BeresKonten', email: 'owner@example.test', password: 'kata-sandi-kuat' },
+  }), env);
+  assert.equal(register.status, 201);
+  const registered = await body(register);
+  let cookie = register.headers.get('set-cookie').split(';')[0];
+
+  const dashHtml = await (await handleRequest(req('/', { headers: { cookie } }), env)).text();
+  for (const id of ['addQrisButton', 'loadButton', 'pairButton', 'webhookButton', 'logoutButton']) {
+    assert.match(dashHtml, new RegExp(`id="${id}"[^>]*disabled`), id);
+  }
+  assert.match(dashHtml, /id="qrisForm"/);
+  assert.match(dashHtml, /id="webhookForm"/);
+  assert.doesNotMatch(dashHtml, /onclick=/);
+  for (const endpoint of ['/api/merchant/qris', '/api/merchant/pair-code', '/api/merchant/webhooks', '/api/merchant/logout', '/api/merchant/session/csrf']) {
+    assert.ok(dashHtml.includes(endpoint), endpoint);
+  }
+
+  // Sesi hasil reload: refresh CSRF lalu semua aksi dashboard.
+  const refresh = await handleRequest(req('/api/merchant/session/csrf', {
+    method: 'POST', headers: { cookie, origin: 'https://qris.example.test' }, body: {},
+  }), env);
+  const { csrf_token } = await body(refresh);
+  const headers = { cookie, 'x-csrf-token': csrf_token };
+
+  const addQris = await handleRequest(req('/api/merchant/qris', {
+    method: 'POST', headers, body: { label: 'Utama', static_payload: buildStaticSample('BERESKONTEN') },
+  }), env);
+  assert.equal(addQris.status, 201);
+
+  // Muat data: kelima endpoint yang dibaca tombol Muat data.
+  for (const path of ['/api/merchant/me', '/api/merchant/qris', '/api/merchant/devices', '/api/merchant/webhooks', '/api/merchant/invoices']) {
+    const res = await handleRequest(req(path, { headers: { cookie } }), env);
+    assert.equal(res.status, 200, path);
+  }
+
+  const pair = await handleRequest(req('/api/merchant/pair-code', { method: 'POST', headers, body: {} }), env);
+  assert.equal(pair.status, 201);
+  assert.match((await body(pair)).code, /^[A-Z2-9]{8}$/);
+
+  const webhook = await handleRequest(req('/api/merchant/webhooks', {
+    method: 'POST', headers, body: { url: 'https://bereskonten.pages.dev/webhooks/qris-listener', events: ['payment.paid', 'payment.unmatched'] },
+  }), env);
+  assert.equal(webhook.status, 201);
+  assert.match((await body(webhook)).secret, /^whsec_/);
+
+  // Keluar: sesi benar-benar dicabut.
+  const logout = await handleRequest(req('/api/merchant/logout', { method: 'POST', headers, body: {} }), env);
+  assert.equal(logout.status, 200);
+  const meAfterLogout = await handleRequest(req('/api/merchant/me', { headers: { cookie } }), env);
+  assert.equal(meAfterLogout.status, 401);
+  assert.equal((await body(meAfterLogout)).code, 'login_required');
+  const homeAfterLogout = await (await handleRequest(req('/', { headers: { cookie } }), env)).text();
+  assert.match(homeAfterLogout, /Daftar merchant pertama/);
+  assert.doesNotMatch(homeAfterLogout, /QRIS merchant/);
+
+  // Aksi Masuk: kata sandi salah ditolak, benar memberi sesi baru.
+  const wrong = await handleRequest(req('/api/merchant/login', {
+    method: 'POST', body: { email: 'owner@example.test', password: 'salah-total-123' },
+  }), env);
+  assert.equal(wrong.status, 401);
+  assert.equal((await body(wrong)).code, 'login_invalid');
+  const login = await handleRequest(req('/api/merchant/login', {
+    method: 'POST', body: { email: 'owner@example.test', password: 'kata-sandi-kuat' },
+  }), env);
+  assert.equal(login.status, 200);
+  cookie = login.headers.get('set-cookie').split(';')[0];
+  const dashAfterLogin = await (await handleRequest(req('/', { headers: { cookie } }), env)).text();
+  assert.match(dashAfterLogin, /QRIS merchant/);
+  assert.doesNotMatch(dashAfterLogin, /Daftar merchant pertama/);
+  assert.ok(registered.api_key);
+});
+
 test('tanpa encryption key pairing gagal jujur dan health tetap terbaca', async () => {
   const env = makeEnv();
   delete env.QRIS_SECRET_ENCRYPTION_KEY;
