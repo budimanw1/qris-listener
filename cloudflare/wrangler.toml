@@ -13,7 +13,7 @@ crons = ["* * * * *"]
 [[d1_databases]]
 binding = "DB"
 database_name = "qris-listener-db"
-database_id = "REPLACE_WITH_D1_DATABASE_ID"
+database_id = "c1cdc2f2-c510-4f80-b0a8-5bbf5fe115c7"
 
 [vars]
 # Pendaftaran merchant tertutup setelah akun pertama. Ubah hanya bila sadar
